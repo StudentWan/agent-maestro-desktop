@@ -33,6 +33,13 @@ import {
 } from "../../copilot/headers";
 import { CopilotUpstreamError, truncateUpstreamBody } from "../../copilot/upstream-error";
 import { isHistoryOwnershipError, prepareHistoryRecovery } from "./responses-history";
+import {
+  flattenResponsesTools,
+  isEmptyToolNameMapping,
+  resolveFlatToolName,
+  type ToolNameMapping,
+} from "./converter/tool-converter";
+import { restoreResponsesPayloadToolNamespaces } from "./responses-stream";
 
 /** Resolve `${baseUrl}/responses`, normalising any trailing `/v1` segment. */
 function resolveResponsesUrl(baseUrl: string): string {
@@ -73,7 +80,7 @@ const STRIPPED_BODY_FIELDS = [
   "client_metadata",
 ] as const;
 
-function isOpenAINativeResponsesModel(model: unknown): boolean {
+export function isOpenAINativeResponsesModel(model: unknown): boolean {
   if (typeof model !== "string") return true;
   const id = model.toLowerCase();
   return (
@@ -87,59 +94,136 @@ function isOpenAINativeResponsesModel(model: unknown): boolean {
   );
 }
 
+/**
+ * Compute the flattened-tool-name mapping that `sanitizeBody` will apply when
+ * forwarding a Responses request to a non-OpenAI model (e.g. MAI-Code).
+ * Returns `undefined` for OpenAI-native models (which accept `type: "namespace"`
+ * natively) or when no `namespace` tools are present.
+ */
+export function buildNativeResponsesToolNameMapping(
+  body: unknown,
+): ToolNameMapping | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const obj = body as Record<string, unknown>;
+  if (isOpenAINativeResponsesModel(obj.model) || !Array.isArray(obj.tools)) {
+    return undefined;
+  }
+  const { mapping } = flattenResponsesTools(obj.tools);
+  return isEmptyToolNameMapping(mapping) ? undefined : mapping;
+}
+
+function flattenInputToolCalls(
+  input: unknown,
+  mapping: ToolNameMapping,
+): { input: unknown; changed: boolean } {
+  if (!Array.isArray(input)) return { input, changed: false };
+  let changed = false;
+  const out = input.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const record = item as Record<string, unknown>;
+    if (
+      (record.type === "function_call" || record.type === "custom_tool_call") &&
+      typeof record.name === "string" &&
+      typeof record.namespace === "string" &&
+      record.namespace.trim().length > 0
+    ) {
+      const flatName = resolveFlatToolName(
+        record.name,
+        record.namespace,
+        mapping,
+      );
+      const { namespace: _ns, ...rest } = record;
+      changed = true;
+      return { ...rest, name: flatName };
+    }
+    return item;
+  });
+  return { input: changed ? out : input, changed };
+}
+
+function flattenToolChoice(
+  toolChoice: unknown,
+  mapping: ToolNameMapping,
+): { toolChoice: unknown; changed: boolean } {
+  if (!toolChoice || typeof toolChoice !== "object" || Array.isArray(toolChoice)) {
+    return { toolChoice, changed: false };
+  }
+  const record = toolChoice as Record<string, unknown>;
+  if (
+    record.type === "function" &&
+    typeof record.name === "string" &&
+    typeof record.namespace === "string" &&
+    record.namespace.trim().length > 0
+  ) {
+    const flatName = resolveFlatToolName(record.name, record.namespace, mapping);
+    const { namespace: _ns, ...rest } = record;
+    return { toolChoice: { ...rest, name: flatName }, changed: true };
+  }
+  return { toolChoice, changed: false };
+}
+
 function sanitizeToolsForModel(
   tools: unknown,
   model: unknown,
-): { tools: unknown; changed: boolean } {
+): { tools: unknown; mapping?: ToolNameMapping; changed: boolean } {
   if (!Array.isArray(tools) || isOpenAINativeResponsesModel(model)) {
     return { tools, changed: false };
   }
 
-  let changed = false;
-  const out: unknown[] = [];
-  for (const tool of tools) {
-    if (!tool || typeof tool !== "object") {
-      out.push(tool);
-      continue;
-    }
-    const typed = tool as { type?: unknown; tools?: unknown };
-    if (typed.type === "tool_search") {
-      changed = true;
-      continue;
-    }
-    if (typed.type === "namespace") {
-      changed = true;
-      if (Array.isArray(typed.tools)) {
-        out.push(...typed.tools);
-      }
-      continue;
-    }
-    out.push(tool);
-  }
-  return { tools: out, changed };
+  const flattened = flattenResponsesTools(tools);
+  return {
+    tools: flattened.tools,
+    mapping: isEmptyToolNameMapping(flattened.mapping)
+      ? undefined
+      : flattened.mapping,
+    changed: flattened.changed,
+  };
 }
 
-function sanitizeBody(body: unknown): unknown {
-  if (!body || typeof body !== "object") return body;
+function sanitizeBody(body: unknown): {
+  body: unknown;
+  toolNameMapping?: ToolNameMapping;
+} {
+  if (!body || typeof body !== "object") return { body };
   const obj = body as Record<string, unknown>;
   let changed = false;
+  let toolNameMapping: ToolNameMapping | undefined;
   const out: Record<string, unknown> = {};
+
+  // Flatten tools first so input history items and tool_choice share the exact
+  // same flat names when forwarding to non-OpenAI Responses models.
+  let sanitizedTools: unknown = obj.tools;
+  if (Object.hasOwn(obj, "tools")) {
+    const res = sanitizeToolsForModel(obj.tools, obj.model);
+    if (res.changed) changed = true;
+    sanitizedTools = res.tools;
+    toolNameMapping = res.mapping;
+  }
+
   for (const [key, value] of Object.entries(obj)) {
     if ((STRIPPED_BODY_FIELDS as readonly string[]).includes(key)) {
       changed = true;
       continue;
     }
     if (key === "tools") {
-      const sanitized = sanitizeToolsForModel(value, obj.model);
-      if (sanitized.changed) {
-        changed = true;
-      }
-      out[key] = sanitized.tools;
+      out[key] = sanitizedTools;
+      continue;
+    }
+    if (key === "input" && toolNameMapping) {
+      const flattenedInput = flattenInputToolCalls(value, toolNameMapping);
+      if (flattenedInput.changed) changed = true;
+      out[key] = flattenedInput.input;
+      continue;
+    }
+    if (key === "tool_choice" && toolNameMapping) {
+      const flattenedChoice = flattenToolChoice(value, toolNameMapping);
+      if (flattenedChoice.changed) changed = true;
+      out[key] = flattenedChoice.toolChoice;
       continue;
     }
     out[key] = value;
   }
-  return changed ? out : body;
+  return { body: changed ? out : body, toolNameMapping };
 }
 
 export class CopilotResponsesClient {
@@ -150,8 +234,9 @@ export class CopilotResponsesClient {
    * body unchanged from Copilot.
    */
   async createResponse(body: unknown): Promise<unknown> {
-    const response = await this.send(body, false);
-    return response.json();
+    const { response, toolNameMapping } = await this.send(body, false);
+    const json = await response.json();
+    return restoreResponsesPayloadToolNamespaces(json, toolNameMapping);
   }
 
   /**
@@ -160,12 +245,17 @@ export class CopilotResponsesClient {
    * returning it to Codex. The upstream already speaks native Responses SSE.
    */
   async createResponseStream(body: unknown): Promise<Response> {
-    return this.send(body, true);
+    const { response } = await this.send(body, true);
+    return response;
   }
 
-  private async send(body: unknown, stream: boolean): Promise<Response> {
+  private async send(
+    body: unknown,
+    stream: boolean,
+  ): Promise<{ response: Response; toolNameMapping?: ToolNameMapping }> {
     const tokenBundle = await this.tokenManager.getTokenBundle();
-    let requestBody = { ...(sanitizeBody(body) as object), stream };
+    const sanitized = sanitizeBody(body);
+    let requestBody = { ...(sanitized.body as object), stream };
 
     // Only retry a rejected HTTP request, before any SSE events or tool calls
     // have reached Codex. Never replay a stream that has already started.
@@ -178,7 +268,9 @@ export class CopilotResponsesClient {
         headers,
         body: JSON.stringify(requestBody),
       });
-      if (response.ok) return response;
+      if (response.ok) {
+        return { response, toolNameMapping: sanitized.toolNameMapping };
+      }
 
       const text = await response.text();
       if (attempt === 0 && isHistoryOwnershipError(response.status, text)) {

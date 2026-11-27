@@ -1,26 +1,248 @@
 import type { CopilotTool } from "../../../copilot/types";
-import type { ResponsesTool, ResponsesToolChoice } from "./types";
+import type {
+  ResponsesFunctionTool,
+  ResponsesTool,
+  ResponsesToolChoice,
+} from "./types";
+
+/**
+ * Bidirectional mapping between a Responses tool identity
+ * (`{ namespace, name }`) and the flat function name exposed to upstream
+ * models that do not understand Responses `type: "namespace"` tool groups
+ * (e.g. ChatCompletions fallback for Gemini, or non-OpenAI Responses models
+ * like MAI-Code).
+ *
+ * Codex dispatches namespaced tools strictly by matching BOTH `namespace`
+ * and `name` on returned `function_call` items — returning only a bare or
+ * flattened name without `namespace` yields `unsupported call: <name>`.
+ */
+export interface ToolNameMapping {
+  /** Flat upstream function name -> original `{ namespace, name }`. */
+  readonly toOriginal: ReadonlyMap<string, { namespace: string; name: string }>;
+  /** `"${namespace}\0${name}"` -> flat upstream function name. */
+  readonly toFlat: ReadonlyMap<string, string>;
+}
+
+const NAMESPACE_KEY_SEP = "\0";
+const FLAT_TOOL_SEPARATOR = "__";
+
+function namespaceKey(namespace: string, name: string): string {
+  return `${namespace}${NAMESPACE_KEY_SEP}${name}`;
+}
+
+/**
+ * Sanitize a segment so flattened names only contain characters accepted by
+ * strict OpenAI / Gemini / Copilot function-name validators (`[a-zA-Z0-9_-]`).
+ */
+function sanitizeToolNameSegment(segment: string): string {
+  const cleaned = segment.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return cleaned.length > 0 ? cleaned : "tool";
+}
+
+export function buildFlattenedToolName(
+  namespace: string,
+  toolName: string,
+): string {
+  const nsSegment = sanitizeToolNameSegment(namespace);
+  const nameSegment = sanitizeToolNameSegment(toolName);
+  const prefix = `${nsSegment}${FLAT_TOOL_SEPARATOR}`;
+  if (nameSegment.startsWith(prefix) && nameSegment.length > prefix.length) {
+    return nameSegment;
+  }
+  return `${prefix}${nameSegment}`;
+}
+
+function allocateFlatName(
+  namespace: string,
+  toolName: string,
+  seenNames: Set<string>,
+): string {
+  const base = buildFlattenedToolName(namespace, toolName);
+  if (!seenNames.has(base)) {
+    return base;
+  }
+  let suffix = 2;
+  while (seenNames.has(`${base}_${suffix}`)) {
+    suffix++;
+  }
+  return `${base}_${suffix}`;
+}
+
+export function isEmptyToolNameMapping(
+  mapping: ToolNameMapping | undefined,
+): boolean {
+  return !mapping || mapping.toOriginal.size === 0;
+}
+
+/**
+ * Resolve a Responses `(name, namespace)` pair to the flat upstream function
+ * name used when forwarding history or `tool_choice` to an upstream model.
+ */
+export function resolveFlatToolName(
+  name: string,
+  namespace: string | undefined,
+  mapping?: ToolNameMapping,
+): string {
+  const trimmedNs = typeof namespace === "string" ? namespace.trim() : "";
+  if (!trimmedNs) return name;
+  const mapped = mapping?.toFlat.get(namespaceKey(trimmedNs, name));
+  if (mapped) return mapped;
+  return buildFlattenedToolName(trimmedNs, name);
+}
+
+/**
+ * Restore the original Responses `{ name, namespace? }` pair for a
+ * `function_call` returned by an upstream model.
+ */
+export function restoreResponsesToolCallName(
+  flatName: string,
+  mapping?: ToolNameMapping,
+): { name: string; namespace?: string } {
+  const original = mapping?.toOriginal.get(flatName);
+  if (!original) {
+    return { name: flatName };
+  }
+  return { name: original.name, namespace: original.namespace };
+}
+
+function isFunctionTool(tool: unknown): tool is ResponsesFunctionTool {
+  return Boolean(
+    tool &&
+      typeof tool === "object" &&
+      (tool as { type?: unknown }).type === "function" &&
+      typeof (tool as { name?: unknown }).name === "string" &&
+      ((tool as { name: string }).name.trim().length > 0),
+  );
+}
+
+/**
+ * Flatten OpenAI Responses `type: "namespace"` tool groups into top-level
+ * `type: "function"` tools while recording the exact reversible mapping so
+ * returned `function_call` items can have their original `namespace` and
+ * `name` restored for Codex.
+ *
+ * Also drops `type: "tool_search"` (which is OpenAI Responses-native).
+ */
+export function flattenResponsesTools(tools?: unknown[]): {
+  tools: unknown[] | undefined;
+  mapping: ToolNameMapping;
+  changed: boolean;
+} {
+  const toOriginal = new Map<string, { namespace: string; name: string }>();
+  const toFlat = new Map<string, string>();
+  const mapping: ToolNameMapping = { toOriginal, toFlat };
+
+  if (!Array.isArray(tools) || tools.length === 0) {
+    return { tools, mapping, changed: false };
+  }
+
+  // Reserve top-level function names first so flattened namespace tools never
+  // collide with a top-level tool that appears later in the array.
+  const reservedTopLevelNames = new Set<string>();
+  for (const tool of tools) {
+    if (isFunctionTool(tool)) {
+      reservedTopLevelNames.add(tool.name);
+    }
+  }
+
+  const seenNames = new Set<string>();
+  const out: unknown[] = [];
+  let changed = false;
+
+  for (const tool of tools) {
+    if (!tool || typeof tool !== "object") {
+      out.push(tool);
+      continue;
+    }
+
+    const typed = tool as {
+      type?: unknown;
+      name?: unknown;
+      description?: unknown;
+      tools?: unknown;
+    };
+
+    if (typed.type === "tool_search") {
+      changed = true;
+      continue;
+    }
+
+    if (typed.type === "namespace") {
+      changed = true;
+      const namespace =
+        typeof typed.name === "string" && typed.name.trim().length > 0
+          ? typed.name.trim()
+          : "";
+      if (!Array.isArray(typed.tools)) continue;
+
+      for (const child of typed.tools) {
+        if (!isFunctionTool(child)) continue;
+
+        if (!namespace) {
+          if (seenNames.has(child.name)) continue;
+          seenNames.add(child.name);
+          out.push(child);
+          continue;
+        }
+
+        const key = namespaceKey(namespace, child.name);
+        if (toFlat.has(key)) continue;
+
+        const taken = new Set<string>([...reservedTopLevelNames, ...seenNames]);
+        const flatName = allocateFlatName(namespace, child.name, taken);
+        seenNames.add(flatName);
+        toFlat.set(key, flatName);
+        toOriginal.set(flatName, { namespace, name: child.name });
+
+        const { defer_loading: _deferLoading, ...rest } = child;
+        out.push({
+          ...rest,
+          name: flatName,
+        });
+      }
+      continue;
+    }
+
+    if (isFunctionTool(tool)) {
+      if (seenNames.has(tool.name)) {
+        changed = true;
+        continue;
+      }
+      seenNames.add(tool.name);
+      out.push(tool);
+      continue;
+    }
+
+    out.push(tool);
+  }
+
+  return { tools: out, mapping, changed };
+}
 
 /**
  * Convert OpenAI Responses-API tool definitions to the OpenAI
- * ChatCompletions tool shape that Copilot accepts.
+ * ChatCompletions tool shape that Copilot accepts, returning both the
+ * converted tool list and a reversible namespace mapping for restoring
+ * namespaced `function_call` items returned by the model.
  *
- * Codex CLI only ever sends `type: "function"` tools — the Responses
- * "computer_use" / "file_search" / "web_search_preview" built-ins don't
- * apply to a generic coding agent. Anything that isn't a function tool we
- * silently drop rather than fail the request, mirroring Claude's
- * permissive tool conversion (`stripUnsupportedCopilotTools`).
+ * Responses `type: "namespace"` groups (used by Codex for MCP servers like
+ * `mcp__agent_channel` and subagent tools like `multi_agent_v1`) are
+ * flattened into unique `type: "function"` tools. Built-in Responses tools
+ * like `web_search` / `tool_search` are silently dropped.
  */
-export function convertResponsesToolsToOpenAI(
+export function convertResponsesToolsToOpenAIWithMapping(
   tools?: ResponsesTool[],
-): CopilotTool[] | undefined {
-  if (!tools || tools.length === 0) return undefined;
+): { tools: CopilotTool[] | undefined; mapping: ToolNameMapping } {
+  const { tools: flattened, mapping } = flattenResponsesTools(tools);
+  if (!flattened || flattened.length === 0) {
+    return { tools: undefined, mapping };
+  }
 
   const out: CopilotTool[] = [];
   const seenNames = new Set<string>();
-  for (const tool of tools) {
-    if (tool.type !== "function") continue;
-    if (!tool.name || seenNames.has(tool.name)) continue;
+  for (const tool of flattened) {
+    if (!isFunctionTool(tool)) continue;
+    if (seenNames.has(tool.name)) continue;
     seenNames.add(tool.name);
     out.push({
       type: "function",
@@ -31,16 +253,31 @@ export function convertResponsesToolsToOpenAI(
       },
     });
   }
-  return out.length > 0 ? out : undefined;
+  return {
+    tools: out.length > 0 ? out : undefined,
+    mapping,
+  };
+}
+
+/**
+ * Convert OpenAI Responses-API tool definitions to the OpenAI
+ * ChatCompletions tool shape that Copilot accepts.
+ */
+export function convertResponsesToolsToOpenAI(
+  tools?: ResponsesTool[],
+): CopilotTool[] | undefined {
+  return convertResponsesToolsToOpenAIWithMapping(tools).tools;
 }
 
 /**
  * Convert Responses `tool_choice` to the ChatCompletions form.
  * Responses "auto" | "none" | "required" map 1:1; the named-function form
- * `{type:"function", name}` becomes `{type:"function", function:{name}}`.
+ * `{type:"function", name, namespace?}` becomes `{type:"function", function:{name}}`
+ * using the flattened name when `namespace` is present.
  */
 export function convertResponsesToolChoiceToOpenAI(
   toolChoice?: ResponsesToolChoice,
+  mapping?: ToolNameMapping,
 ): string | { type: string; function?: { name: string } } | undefined {
   if (toolChoice === undefined) return undefined;
 
@@ -56,9 +293,14 @@ export function convertResponsesToolChoiceToOpenAI(
   }
 
   if (toolChoice && toolChoice.type === "function" && toolChoice.name) {
+    const name = resolveFlatToolName(
+      toolChoice.name,
+      toolChoice.namespace,
+      mapping,
+    );
     return {
       type: "function",
-      function: { name: toolChoice.name },
+      function: { name },
     };
   }
 

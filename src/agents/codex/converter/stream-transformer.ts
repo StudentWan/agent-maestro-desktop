@@ -1,4 +1,8 @@
 import type { CopilotStreamChoice } from "../../../copilot/types";
+import {
+  restoreResponsesToolCallName,
+  type ToolNameMapping,
+} from "./tool-converter";
 import type {
   ResponsesOutputItem,
   ResponsesResponse,
@@ -109,6 +113,7 @@ export function buildResponsesFailureSSEFromState(
 
 export interface ResponsesStreamTransformerOptions {
   emitReasoning?: boolean;
+  toolNameMapping?: ToolNameMapping;
   state?: ResponsesStreamState;
   /**
    * When true, empty/reasoning-only completions close any open output item
@@ -123,6 +128,7 @@ export function createResponsesStreamTransformer(
   originalModel: string,
   {
     emitReasoning = true,
+    toolNameMapping,
     state,
     deferEmptyFailure = false,
   }: ResponsesStreamTransformerOptions = {},
@@ -172,6 +178,7 @@ export function createResponsesStreamTransformer(
         itemId: string;
         callId: string;
         name: string;
+        namespace?: string;
         accumulatedArgs: string;
       };
   let open: OpenBlock | null = null;
@@ -371,6 +378,7 @@ export function createResponsesStreamTransformer(
         type: "function_call",
         call_id: open.callId,
         name: open.name,
+        ...(open.namespace ? { namespace: open.namespace } : {}),
         arguments: open.accumulatedArgs,
         status: "completed",
       };
@@ -487,7 +495,9 @@ export function createResponsesStreamTransformer(
       const outputIndex = ++streamState.outputIndex;
       const itemId = `fc_${responseId}_${outputIndex}`;
       const callId = delta.id || `call_${Date.now()}_${index}`;
-      const name = delta.function?.name ?? "";
+      const resolved = delta.function?.name
+        ? restoreResponsesToolCallName(delta.function.name, toolNameMapping)
+        : { name: "" };
 
       block = {
         kind: "tool",
@@ -495,7 +505,8 @@ export function createResponsesStreamTransformer(
         toolIndex: index,
         itemId,
         callId,
-        name,
+        name: resolved.name,
+        namespace: resolved.namespace,
         accumulatedArgs: "",
       };
       open = block;
@@ -505,7 +516,8 @@ export function createResponsesStreamTransformer(
         id: itemId,
         type: "function_call",
         call_id: callId,
-        name,
+        name: resolved.name,
+        ...(resolved.namespace ? { namespace: resolved.namespace } : {}),
         arguments: "",
         status: "completed",
       };
@@ -527,10 +539,18 @@ export function createResponsesStreamTransformer(
     // Keep the snapshot's name up-to-date if the model streamed the name in
     // a later chunk (rare, but the OpenAI spec allows it).
     if (delta.function?.name && !block.name) {
-      block.name = delta.function.name;
+      const resolved = restoreResponsesToolCallName(
+        delta.function.name,
+        toolNameMapping,
+      );
+      block.name = resolved.name;
+      block.namespace = resolved.namespace;
       const item = responseSnapshot.output[block.outputIndex];
       if (item && item.type === "function_call") {
         item.name = block.name;
+        if (block.namespace) {
+          item.namespace = block.namespace;
+        }
       }
     }
 

@@ -1,4 +1,53 @@
 import { createParser, type EventSourceParser } from "eventsource-parser";
+import {
+  isEmptyToolNameMapping,
+  restoreResponsesToolCallName,
+  type ToolNameMapping,
+} from "./converter/tool-converter";
+
+/**
+ * Restore original Responses `{ name, namespace }` on any `function_call` item
+ * whose name was flattened to satisfy a non-OpenAI upstream endpoint.
+ */
+export function restoreFunctionCallNamespaceInItem(
+  item: Record<string, unknown>,
+  mapping?: ToolNameMapping,
+): boolean {
+  if (isEmptyToolNameMapping(mapping)) return false;
+  if (item.type !== "function_call") return false;
+  if (typeof item.name !== "string" || item.name.length === 0) return false;
+  if (typeof item.namespace === "string" && item.namespace.length > 0) {
+    return false;
+  }
+  const resolved = restoreResponsesToolCallName(item.name, mapping);
+  if (!resolved.namespace) return false;
+  item.name = resolved.name;
+  item.namespace = resolved.namespace;
+  return true;
+}
+
+/**
+ * Restore flattened `function_call` names on a non-streaming Responses JSON
+ * payload. Returns a shallowly-cloned payload when any output item changed.
+ */
+export function restoreResponsesPayloadToolNamespaces(
+  payload: unknown,
+  mapping?: ToolNameMapping,
+): unknown {
+  if (isEmptyToolNameMapping(mapping) || !isRecord(payload)) return payload;
+  if (!Array.isArray(payload.output)) return payload;
+  let changed = false;
+  const output = payload.output.map((item) => {
+    if (!isRecord(item)) return item;
+    const copy = { ...item };
+    if (restoreFunctionCallNamespaceInItem(copy, mapping)) {
+      changed = true;
+      return copy;
+    }
+    return item;
+  });
+  return changed ? { ...payload, output } : payload;
+}
 
 /**
  * Copilot can return a different opaque ID in every event for the same
@@ -10,10 +59,13 @@ import { createParser, type EventSourceParser } from "eventsource-parser";
  * items remain usable in subsequent requests. Never rewrite call_id or
  * encrypted_content. Each HTTP stream owns its own mapping.
  */
-export function createResponsesItemIdNormalizer(): TransformStream<
+export function createResponsesItemIdNormalizer(options?: {
+  toolNameMapping?: ToolNameMapping;
+}): TransformStream<
   Uint8Array,
   string
 > {
+  const toolNameMapping = options?.toolNameMapping;
   const itemIds = new Map<number, string>();
   const decoder = new TextDecoder();
   let parser: EventSourceParser;
@@ -59,16 +111,23 @@ export function createResponsesItemIdNormalizer(): TransformStream<
       Number.isSafeInteger(index) &&
       index >= 0
     ) {
-      if (isRecord(event.item))
+      if (isRecord(event.item)) {
         changed = normalizeId(event.item, "id", index) || changed;
+        changed =
+          restoreFunctionCallNamespaceInItem(event.item, toolNameMapping) ||
+          changed;
+      }
       changed = normalizeId(event, "item_id", index) || changed;
     }
 
     // completed/incomplete/failed can all carry final output snapshots.
     if (isRecord(event.response) && Array.isArray(event.response.output)) {
       event.response.output.forEach((item, outputIndex) => {
-        if (isRecord(item))
+        if (isRecord(item)) {
           changed = normalizeId(item, "id", outputIndex) || changed;
+          changed =
+            restoreFunctionCallNamespaceInItem(item, toolNameMapping) || changed;
+        }
       });
     }
     return changed ? JSON.stringify(event) : data;

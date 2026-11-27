@@ -190,6 +190,80 @@ describe("CopilotResponsesClient", () => {
     ]);
   });
 
+  it("qualifies flattened namespace tools and restores namespace on non-streaming responses for non-OpenAI models", async () => {
+    mockFetch.mockResolvedValueOnce(
+      createFetchResponse({
+        id: "resp_mai",
+        object: "response",
+        output: [
+          {
+            id: "fc_1",
+            type: "function_call",
+            call_id: "call_1",
+            name: "mcp__agent_channel__channel_status",
+            arguments: "{}",
+            status: "completed",
+          },
+        ],
+      }),
+    );
+
+    const result = (await client.createResponse({
+      model: "mai-code-2-flash",
+      input: [
+        { role: "user", content: "check status" },
+        {
+          type: "function_call",
+          call_id: "call_prev",
+          namespace: "mcp__node_repl",
+          name: "js",
+          arguments: '{"code":"1+1"}',
+        },
+        {
+          type: "function_call_output",
+          call_id: "call_prev",
+          output: "2",
+        },
+      ],
+      tools: [
+        {
+          type: "namespace",
+          name: "mcp__agent_channel",
+          tools: [{ type: "function", name: "channel_status", parameters: {} }],
+        },
+        {
+          type: "namespace",
+          name: "mcp__cua_repl",
+          tools: [{ type: "function", name: "js", parameters: {} }],
+        },
+        {
+          type: "namespace",
+          name: "mcp__node_repl",
+          tools: [{ type: "function", name: "js", parameters: {} }],
+        },
+      ],
+    })) as { output: Array<{ name: string; namespace?: string }> };
+
+    const sentBody = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(sentBody.tools.map((t: { name: string }) => t.name)).toEqual([
+      "mcp__agent_channel__channel_status",
+      "mcp__cua_repl__js",
+      "mcp__node_repl__js",
+    ]);
+    expect(sentBody.input[1]).toEqual({
+      type: "function_call",
+      call_id: "call_prev",
+      name: "mcp__node_repl__js",
+      arguments: '{"code":"1+1"}',
+    });
+    expect(result.output[0]).toMatchObject({
+      type: "function_call",
+      call_id: "call_1",
+      name: "channel_status",
+      namespace: "mcp__agent_channel",
+    });
+  });
+
   describe.each(["createResponse", "createResponseStream"] as const)(
     "%s account history recovery",
     (method) => {

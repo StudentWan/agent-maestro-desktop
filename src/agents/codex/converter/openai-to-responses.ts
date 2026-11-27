@@ -1,4 +1,8 @@
 import type { CopilotCompletionResponse } from "../../../copilot/types";
+import {
+  restoreResponsesToolCallName,
+  type ToolNameMapping,
+} from "./tool-converter";
 import type {
   ResponsesOutputItem,
   ResponsesResponse,
@@ -22,6 +26,7 @@ import type {
 export function convertOpenAIToResponses(
   copilotResponse: CopilotCompletionResponse,
   originalModel: string,
+  options?: { toolNameMapping?: ToolNameMapping },
 ): ResponsesResponse {
   const choice = copilotResponse.choices[0];
   const output: ResponsesOutputItem[] = [];
@@ -47,11 +52,16 @@ export function convertOpenAIToResponses(
     if (choice.message.tool_calls) {
       for (const call of choice.message.tool_calls) {
         if (call.type !== "function") continue;
+        const resolved = restoreResponsesToolCallName(
+          call.function.name,
+          options?.toolNameMapping,
+        );
         output.push({
           id: `fc_${copilotResponse.id || Date.now()}_${callCounter++}`,
           type: "function_call",
           call_id: call.id,
-          name: call.function.name,
+          name: resolved.name,
+          ...(resolved.namespace ? { namespace: resolved.namespace } : {}),
           arguments: call.function.arguments ?? "",
           status: "completed",
         });

@@ -2,10 +2,13 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import { stream } from "hono/streaming";
 import type { CopilotClient } from "../../../copilot/client";
-import type { CopilotResponsesClient } from "../responses-client";
+import {
+  buildNativeResponsesToolNameMapping,
+  type CopilotResponsesClient,
+} from "../responses-client";
 import { createResponsesItemIdNormalizer } from "../responses-stream";
 import { CopilotUpstreamError } from "../../../copilot/upstream-error";
-import { convertResponsesToOpenAI } from "../converter/responses-to-openai";
+import { convertResponsesToOpenAIWithMapping } from "../converter/responses-to-openai";
 import { convertOpenAIToResponses } from "../converter/openai-to-responses";
 import {
   buildResponsesFailureSSEFromState,
@@ -240,7 +243,8 @@ export function registerResponsesRoute(
         originalModel,
         requestBody.reasoning?.effort,
       );
-      const baseRequest = convertResponsesToOpenAI(requestBody, { reasoningEffort });
+      const { request: baseRequest, toolNameMapping } =
+        convertResponsesToOpenAIWithMapping(requestBody, { reasoningEffort });
       const attempts = buildChatFallbackAttempts(baseRequest, originalModel);
 
       const openStreamWithReasoningFallback = async (
@@ -329,6 +333,7 @@ export function registerResponsesRoute(
               .pipeThrough(
                 createResponsesStreamTransformer(originalModel, {
                   emitReasoning,
+                  toolNameMapping,
                   state: attemptState,
                   deferEmptyFailure: hasMoreAttempts,
                 }),
@@ -438,6 +443,7 @@ export function registerResponsesRoute(
       let lastResponsesPayload = convertOpenAIToResponses(
         await completeWithReasoningFallback(attempts[0]),
         originalModel,
+        { toolNameMapping },
       );
       for (let attemptIdx = 1; attemptIdx < attempts.length; attemptIdx++) {
         if (lastResponsesPayload.output.length > 0) break;
@@ -445,7 +451,11 @@ export function registerResponsesRoute(
           `[Codex Responses Route] Empty ChatCompletions response for model=${originalModel} (attempt ${attemptIdx}/${attempts.length}); retrying with fallback parameters`,
         );
         const retryCompletion = await completeWithReasoningFallback(attempts[attemptIdx]);
-        lastResponsesPayload = convertOpenAIToResponses(retryCompletion, originalModel);
+        lastResponsesPayload = convertOpenAIToResponses(
+          retryCompletion,
+          originalModel,
+          { toolNameMapping },
+        );
       }
 
       if (lastResponsesPayload.usage) {
@@ -478,8 +488,14 @@ export function registerResponsesRoute(
         const inputEstimate = Math.ceil(JSON.stringify(requestBody).length / 6);
         c.set("loggedInputTokens", inputEstimate);
 
+        const nativeToolNameMapping =
+          buildNativeResponsesToolNameMapping(requestBody);
         const reader = upstream.body
-          .pipeThrough(createResponsesItemIdNormalizer())
+          .pipeThrough(
+            createResponsesItemIdNormalizer({
+              toolNameMapping: nativeToolNameMapping,
+            }),
+          )
           .getReader();
 
         return stream(c, async (s) => {
