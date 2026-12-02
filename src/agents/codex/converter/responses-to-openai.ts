@@ -132,7 +132,49 @@ function normalizeInput(input: ResponsesRequest["input"]): ResponsesInputItem[] 
       } satisfies ResponsesMessageInput,
     ];
   }
-  return input;
+  const items: ResponsesInputItem[] = [];
+  for (const item of input) {
+    let noticeText: string | undefined;
+    if (
+      item &&
+      (item.type === "message" || item.type === undefined) &&
+      item.role === "developer"
+    ) {
+      const content = item.content;
+      if (typeof content === "string") {
+        noticeText = content;
+      } else if (
+        Array.isArray(content) &&
+        content.length === 1 &&
+        content[0]?.type === "input_text"
+      ) {
+        noticeText = content[0].text;
+      }
+    }
+
+    const previous = items[items.length - 1];
+    if (
+      noticeText !== undefined &&
+      /^\s*<image_resize_notice>[^<]*<\/image_resize_notice>\s*$/.test(noticeText) &&
+      previous?.type === "function_call_output" &&
+      Array.isArray(previous.output) &&
+      previous.output.some((part) => part?.type === "input_image")
+    ) {
+      // Codex emits size metadata immediately after the image result. Keep it
+      // with that image before tool batching reorders parallel results. Only
+      // fold a standalone notice so other developer instructions keep their role.
+      items[items.length - 1] = {
+        ...previous,
+        output: [
+          ...previous.output,
+          { type: "input_text", text: `\n${noticeText}` } satisfies ResponsesContentPart,
+        ],
+      };
+    } else {
+      items.push(item);
+    }
+  }
+  return items;
 }
 
 type ToolCallInputItem =

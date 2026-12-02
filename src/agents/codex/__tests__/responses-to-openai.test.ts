@@ -3,7 +3,11 @@ import {
   ResponsesRequestError,
   convertResponsesToOpenAI,
 } from "../converter/responses-to-openai";
-import type { ResponsesRequest } from "../converter/types";
+import type {
+  ResponsesInputItem,
+  ResponsesMessageInput,
+  ResponsesRequest,
+} from "../converter/types";
 
 describe("convertResponsesToOpenAI", () => {
   it("flattens a string `input` into a single user message after instructions", () => {
@@ -302,6 +306,193 @@ describe("convertResponsesToOpenAI", () => {
       role: "tool",
       tool_call_id: "call_img",
       content: "Loaded image: [Image content omitted]",
+    });
+  });
+
+  describe("image resize notices", () => {
+    const noticeA =
+      "<image_resize_notice>Image 1 was resized from 1920x1080 to 1280x720.</image_resize_notice>";
+    const noticeB =
+      "<image_resize_notice>Image 1 was resized from 1200x900 to 800x600.</image_resize_notice>";
+
+    function imageOutput(callId: string): ResponsesInputItem {
+      return {
+        type: "function_call_output",
+        call_id: callId,
+        output: [
+          { type: "input_text", text: `Loaded ${callId}: ` },
+          { type: "input_image", image_url: "data:image/png;base64,AAAA" },
+        ],
+      };
+    }
+
+    it.each([true, false])(
+      "keeps each parallel image's size metadata in its own tool result (tools declared: %s)",
+      (withTools) => {
+        const request: ResponsesRequest = {
+          model: "gemini-4-neon",
+          input: [
+            { role: "user", content: "inspect both screenshots" },
+            {
+              type: "function_call",
+              call_id: "call_a",
+              name: "view_image",
+              arguments: "{}",
+            },
+            {
+              type: "function_call",
+              call_id: "call_b",
+              name: "view_image",
+              arguments: "{}",
+            },
+            imageOutput("call_a"),
+            {
+              type: "message",
+              role: "developer",
+              content: [{ type: "input_text", text: noticeA }],
+            },
+            imageOutput("call_b"),
+            {
+              type: "message",
+              role: "developer",
+              content: [{ type: "input_text", text: noticeB }],
+            },
+            { role: "user", content: "continue" },
+          ],
+          ...(withTools
+            ? { tools: [{ type: "function", name: "view_image" }] }
+            : {}),
+        };
+        const original = structuredClone(request);
+
+        const result = convertResponsesToOpenAI(request);
+        expect(result.messages.map((message) => message.role)).toEqual([
+          "user", "assistant", "tool", "tool", "user",
+        ]);
+        expect(result.messages[1].tool_calls?.map((call) => call.id)).toEqual([
+          "call_a", "call_b",
+        ]);
+        expect(result.messages.slice(2, 4)).toEqual([
+          {
+            role: "tool",
+            tool_call_id: "call_a",
+            content: `Loaded call_a: [Image content omitted]\n${noticeA}`,
+          },
+          {
+            role: "tool",
+            tool_call_id: "call_b",
+            content: `Loaded call_b: [Image content omitted]\n${noticeB}`,
+          },
+        ]);
+        expect(request).toEqual(original);
+        expect(convertResponsesToOpenAI(request)).toEqual(result);
+      },
+    );
+
+    it.each(["string", "parts"])(
+      "recognizes a standalone %s notice without an explicit message type",
+      (format) => {
+        const result = convertResponsesToOpenAI({
+          model: "gemini-4-neon",
+          input: [
+            {
+              type: "function_call",
+              call_id: "call_a",
+              name: "view_image",
+              arguments: "{}",
+            },
+            imageOutput("call_a"),
+            {
+              role: "developer",
+              content: format === "string"
+                ? noticeA
+                : [{ type: "input_text", text: noticeA }],
+            },
+          ],
+        });
+        expect(result.messages).toHaveLength(2);
+        expect(result.messages[1]).toEqual({
+          role: "tool",
+          tool_call_id: "call_a",
+          content: `Loaded call_a: [Image content omitted]\n${noticeA}`,
+        });
+      },
+    );
+
+    it.each<{
+      label: string;
+      content: ResponsesMessageInput["content"];
+      text: string;
+    }>([
+      {
+        label: "ordinary developer instructions",
+        content: "Keep the project constraints.",
+        text: "Keep the project constraints.",
+      },
+      {
+        label: "instructions after a notice",
+        content: `${noticeA}\nKeep the project constraints.`,
+        text: `${noticeA}\nKeep the project constraints.`,
+      },
+      {
+        label: "multiple content parts",
+        content: [
+          { type: "input_text", text: noticeA },
+          { type: "input_text", text: "Keep the project constraints." },
+        ],
+        text: `${noticeA}Keep the project constraints.`,
+      },
+      {
+        label: "text between multiple notice blocks",
+        content: `${noticeA}Keep the project constraints.${noticeB}`,
+        text: `${noticeA}Keep the project constraints.${noticeB}`,
+      },
+    ])("preserves $label as system context", ({ content, text }) => {
+      const result = convertResponsesToOpenAI({
+        model: "gemini-4-neon",
+        input: [
+          {
+            type: "function_call",
+            call_id: "call_a",
+            name: "view_image",
+            arguments: "{}",
+          },
+          imageOutput("call_a"),
+          { type: "message", role: "developer", content },
+        ],
+      });
+      expect(result.messages[1].content).toBe("Loaded call_a: [Image content omitted]");
+      expect(result.messages[2]).toEqual({ role: "system", content: text });
+    });
+
+    it("preserves a resize notice when the preceding output contains no image", () => {
+      const result = convertResponsesToOpenAI({
+        model: "gemini-4-neon",
+        input: [
+          {
+            type: "function_call",
+            call_id: "call_a",
+            name: "exec_command",
+            arguments: "{}",
+          },
+          {
+            type: "function_call_output",
+            call_id: "call_a",
+            output: "command output",
+          },
+          { role: "developer", content: noticeA },
+        ],
+      });
+      expect(result.messages[1].content).toBe("command output");
+      expect(result.messages[2]).toEqual({ role: "system", content: noticeA });
+    });
+
+    it("preserves a resize notice with no preceding tool result", () => {
+      const result = convertResponsesToOpenAI({
+        model: "gemini-4-neon",
+        input: [{ role: "developer", content: noticeA }],
+      });
+      expect(result.messages).toEqual([{ role: "system", content: noticeA }]);
     });
   });
 
