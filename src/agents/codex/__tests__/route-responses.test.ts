@@ -821,4 +821,297 @@ describe("codex responses route", () => {
     expect(text).toContain('"code":"invalid_request_error"');
     expect(text).not.toContain('"code":"server_error"');
   });
+
+  it("streams Gemini reasoning deltas immediately before tool_calls arrive instead of buffering until tool call start", async () => {
+    const encoder = new TextEncoder();
+    let releaseToolCall!: () => void;
+    const toolCallGate = new Promise<void>((resolve) => {
+      releaseToolCall = resolve;
+    });
+
+    const upstreamStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n',
+          ),
+        );
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_text: "**Investigating**\n\nChecking logs" }, finish_reason: null }] })}\n\n`,
+          ),
+        );
+        await toolCallGate;
+        controller.enqueue(
+          encoder.encode(
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"exec_command","arguments":"{\\"cmd\\":\\"ls\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+          ),
+        );
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+
+    const chatCompletionStream = vi.fn().mockResolvedValue(new Response(upstreamStream));
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+      showGeminiReasoning: true,
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: "inspect repo",
+        stream: true,
+        tools: [{ type: "function", name: "exec_command" }],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Read until we observe the reasoning delta while tool_calls are still blocked.
+    let beforeToolCallText = "";
+    while (!beforeToolCallText.includes('"type":"response.reasoning_summary_text.delta"')) {
+      const { done, value } = await reader.read();
+      expect(done).toBe(false);
+      beforeToolCallText += decoder.decode(value, { stream: true });
+    }
+
+    expect(beforeToolCallText).toContain("**Investigating**");
+    expect(beforeToolCallText).not.toContain('"type":"function_call"');
+
+    // Now unblock tool_calls and drain the rest of the stream.
+    releaseToolCall();
+    let fullText = beforeToolCallText;
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      fullText += decoder.decode(value, { stream: true });
+    }
+
+    const events = fullText
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)));
+
+    expect(events.map((e) => e.sequence_number)).toEqual(events.map((_, idx) => idx));
+    expect(events.filter((e) => e.type === "response.created")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "response.completed")).toHaveLength(1);
+    const completed = events.find((e) => e.type === "response.completed");
+    expect(completed.response.output).toMatchObject([
+      { type: "reasoning", summary: [{ type: "summary_text", text: "**Investigating**\n\nChecking logs" }] },
+      { type: "function_call", call_id: "call_1", name: "exec_command" },
+    ]);
+  });
+
+  it("recovers seamlessly on the same SSE stream when live-streamed reasoning ends without text or tool calls", async () => {
+    const reasoningOnlyStream = new Response(
+      new TextEncoder().encode(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_text: "**Thinking**\n\nRetrying" }, finish_reason: null }] })}\n\n` +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+    const workingStream = new Response(
+      new TextEncoder().encode(
+        'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"exec_command","arguments":"{\\"cmd\\":\\"git status\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+
+    const chatCompletionStream = vi
+      .fn()
+      .mockResolvedValueOnce(reasoningOnlyStream)
+      .mockResolvedValueOnce(workingStream);
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+      showGeminiReasoning: true,
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: "check git status",
+        stream: true,
+        tools: [{ type: "function", name: "exec_command" }],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const events = (await res.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)));
+
+    expect(chatCompletionStream).toHaveBeenCalledTimes(2);
+    expect(chatCompletionStream.mock.calls[1][0].tool_choice).toBe("required");
+    expect(events.filter((e) => e.type === "response.created")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "response.failed")).toHaveLength(0);
+    expect(events.filter((e) => e.type === "response.completed")).toHaveLength(1);
+    expect(events.map((e) => e.sequence_number)).toEqual(events.map((_, idx) => idx));
+
+    const itemAddedIndices = events
+      .filter((e) => e.type === "response.output_item.added")
+      .map((e) => e.output_index);
+    expect(itemAddedIndices).toEqual([0, 1]);
+
+    const completed = events.find((e) => e.type === "response.completed");
+    expect(completed.response.output).toMatchObject([
+      { type: "reasoning", summary: [{ type: "summary_text", text: "**Thinking**\n\nRetrying" }] },
+      { type: "function_call", call_id: "call_2", name: "exec_command" },
+    ]);
+  });
+
+  it("emits a single response.failed when live-streamed reasoning fails on attempt 1 and retry connection throws", async () => {
+    const reasoningOnlyStream = new Response(
+      new TextEncoder().encode(
+        'data: {"choices":[{"index":0,"delta":{"reasoning_text":"partial thought"},"finish_reason":null}]}\n\n' +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+
+    const chatCompletionStream = vi
+      .fn()
+      .mockResolvedValueOnce(reasoningOnlyStream)
+      .mockRejectedValueOnce(new Error("transient connect failure"));
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+      showGeminiReasoning: true,
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: "check status",
+        stream: true,
+        tools: [{ type: "function", name: "exec_command" }],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const events = (await res.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)));
+
+    expect(events.filter((e) => e.type === "response.created")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "response.failed")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "response.completed")).toHaveLength(0);
+    expect(events.map((e) => e.sequence_number)).toEqual(events.map((_, idx) => idx));
+    const failed = events.find((e) => e.type === "response.failed");
+    expect(failed.response.output).toMatchObject([
+      { type: "reasoning", summary: [{ type: "summary_text", text: "partial thought" }] },
+    ]);
+  });
+
+  it("emits response.failed cleanly when an unstreamed empty attempt is followed by a failed retry connection", async () => {
+    const emptyStream = new Response(
+      new TextEncoder().encode(
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n' +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":800,"total_tokens":900}}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+
+    const chatCompletionStream = vi
+      .fn()
+      .mockResolvedValueOnce(emptyStream)
+      .mockRejectedValueOnce(new Error("connect failed"));
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: "check status",
+        stream: true,
+        tools: [{ type: "function", name: "exec_command" }],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const events = (await res.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)));
+
+    expect(events.filter((e) => e.type === "response.created")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "response.failed")).toHaveLength(1);
+    expect(events.map((e) => e.sequence_number)).toEqual(events.map((_, idx) => idx));
+  });
+
+  it("emits exactly one response.failed with monotonic sequence_number when all live-reasoning attempts fail empty", async () => {
+    const makeReasoningOnly = (text: string) =>
+      new Response(
+        new TextEncoder().encode(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_text: text }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "error" }] })}\n\n` +
+            "data: [DONE]\n\n",
+        ),
+      );
+
+    const chatCompletionStream = vi
+      .fn()
+      .mockResolvedValueOnce(makeReasoningOnly("attempt 1 thought"))
+      .mockResolvedValueOnce(makeReasoningOnly("attempt 2 thought"));
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+      showGeminiReasoning: true,
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: "check status",
+        stream: true,
+        tools: [{ type: "function", name: "exec_command" }],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const events = (await res.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)));
+
+    expect(chatCompletionStream).toHaveBeenCalledTimes(2);
+    expect(events.filter((e) => e.type === "response.created")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "response.failed")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "response.completed")).toHaveLength(0);
+    expect(events.map((e) => e.sequence_number)).toEqual(events.map((_, idx) => idx));
+    const failed = events.find((e) => e.type === "response.failed");
+    expect(failed.response.output).toMatchObject([
+      { type: "reasoning", summary: [{ type: "summary_text", text: "attempt 1 thought" }] },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "attempt 2 thought" }] },
+    ]);
+  });
 });
