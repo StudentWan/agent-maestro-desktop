@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { createResponsesStreamTransformer } from "../converter/stream-transformer";
+import {
+  createResponsesStreamState,
+  createResponsesStreamTransformer,
+} from "../converter/stream-transformer";
 import type { ResponsesStreamEvent } from "../converter/types";
 
 /**
@@ -275,5 +278,101 @@ describe("createResponsesStreamTransformer", () => {
     const types = events.map((e) => e.type);
     expect(types).toContain("response.failed");
     expect(types).not.toContain("response.completed");
+  });
+
+  it("closes reasoning cleanly and continues the same Responses stream across shared-state retry attempts", async () => {
+    const state = createResponsesStreamState();
+
+    async function collect(
+      payloads: unknown[],
+      deferEmptyFailure: boolean,
+    ): Promise<ResponsesStreamEvent[]> {
+      const transformer = createResponsesStreamTransformer("gemini-4-neon", {
+        emitReasoning: true,
+        state,
+        deferEmptyFailure,
+      });
+      const writer = transformer.writable.getWriter();
+      void writer.write(buildCopilotSSE(payloads)).then(() => writer.close());
+
+      const events: ResponsesStreamEvent[] = [];
+      const reader = transformer.readable.getReader();
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const frame of value.split("\n\n")) {
+          const trimmed = frame.trim();
+          if (!trimmed) continue;
+          const dataLine = trimmed.split("\n").find((l) => l.startsWith("data: "));
+          if (!dataLine) continue;
+          events.push(JSON.parse(dataLine.slice(6)) as ResponsesStreamEvent);
+        }
+      }
+      return events;
+    }
+
+    const attempt1 = await collect(
+      [
+        { choices: [{ index: 0, delta: { reasoning_text: "first thought" }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: "error" }] },
+      ],
+      true,
+    );
+    expect(attempt1.map((e) => e.type)).toEqual([
+      "response.created",
+      "response.in_progress",
+      "response.output_item.added",
+      "response.reasoning_summary_part.added",
+      "response.reasoning_summary_text.delta",
+      "response.reasoning_summary_text.done",
+      "response.reasoning_summary_part.done",
+      "response.output_item.done",
+    ]);
+    expect(state.emptyFailureMessage).toContain("finish_reason=error");
+
+    const attempt2 = await collect(
+      [
+        {
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_retry",
+                    type: "function",
+                    function: { name: "exec_command", arguments: '{"cmd":"pwd"}' },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+        },
+      ],
+      false,
+    );
+
+    const allEvents = [...attempt1, ...attempt2];
+    expect(allEvents.filter((e) => e.type === "response.created")).toHaveLength(1);
+    expect(allEvents.filter((e) => e.type === "response.completed")).toHaveLength(1);
+    expect(allEvents.filter((e) => e.type === "response.failed")).toHaveLength(0);
+
+    // Strictly monotonic sequence_number across both attempts with no gaps.
+    expect(allEvents.map((e) => e.sequence_number)).toEqual(
+      allEvents.map((_, idx) => idx),
+    );
+
+    const completed = allEvents.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.completed" }> =>
+        e.type === "response.completed",
+    );
+    expect(completed?.response.id).toBe(state.responseId);
+    expect(completed?.response.output).toMatchObject([
+      { type: "reasoning", summary: [{ type: "summary_text", text: "first thought" }] },
+      { type: "function_call", call_id: "call_retry", name: "exec_command" },
+    ]);
   });
 });

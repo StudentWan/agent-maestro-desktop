@@ -35,15 +35,102 @@ import type {
  * which matches Codex's SSE parser exactly (it ignores the event line
  * and parses the JSON, but emitting it keeps the bytes inspectable).
  */
+/**
+ * Shared protocol state for a single logical OpenAI Responses SSE stream.
+ *
+ * Passing a shared state into `createResponsesStreamTransformer` lets the route
+ * stream reasoning summaries live on attempt 1 while still continuing the same
+ * Responses stream (same `responseId`, monotonic `sequence_number` and
+ * `output_index`, single `response.created`) if an empty/reasoning-only attempt
+ * has to retry with fallback parameters.
+ */
+export interface ResponsesStreamState {
+  responseId: string;
+  createdAt: number;
+  sequence: number;
+  outputIndex: number;
+  sentInitial: boolean;
+  output: ResponsesOutputItem[];
+  usage?: ResponsesResponse["usage"];
+  emptyFailureMessage?: string;
+}
+
+export function createResponsesStreamState(): ResponsesStreamState {
+  return {
+    responseId: `resp_${Date.now()}`,
+    createdAt: Math.floor(Date.now() / 1000),
+    sequence: 0,
+    outputIndex: -1,
+    sentInitial: false,
+    output: [],
+  };
+}
+
+export function buildResponsesFailureSSEFromState(
+  originalModel: string,
+  state: ResponsesStreamState,
+  message: string,
+): string {
+  const snapshot: ResponsesResponse = {
+    id: state.responseId,
+    object: "response",
+    created_at: state.createdAt,
+    status: "failed",
+    model: originalModel,
+    output: state.output.slice(),
+    usage: state.usage ? { ...state.usage } : undefined,
+    error: { code: "server_error", message },
+    conversation_id: null,
+  };
+  let out = "";
+  if (!state.sentInitial) {
+    state.sentInitial = true;
+    const created: ResponsesStreamEvent = {
+      type: "response.created",
+      sequence_number: state.sequence++,
+      response: { ...snapshot, status: "in_progress", error: null },
+    };
+    const inProgress: ResponsesStreamEvent = {
+      type: "response.in_progress",
+      sequence_number: state.sequence++,
+      response: { ...snapshot, status: "in_progress", error: null },
+    };
+    out += `event: ${created.type}\ndata: ${JSON.stringify(created)}\n\n`;
+    out += `event: ${inProgress.type}\ndata: ${JSON.stringify(inProgress)}\n\n`;
+  }
+  const failed: ResponsesStreamEvent = {
+    type: "response.failed",
+    sequence_number: state.sequence++,
+    response: snapshot,
+  };
+  out += `event: ${failed.type}\ndata: ${JSON.stringify(failed)}\n\n`;
+  return out;
+}
+
+export interface ResponsesStreamTransformerOptions {
+  emitReasoning?: boolean;
+  state?: ResponsesStreamState;
+  /**
+   * When true, empty/reasoning-only completions close any open output item
+   * cleanly and record `state.emptyFailureMessage` without emitting a terminal
+   * `response.failed` event, allowing the caller to seamlessly retry on the
+   * same Responses SSE stream.
+   */
+  deferEmptyFailure?: boolean;
+}
+
 export function createResponsesStreamTransformer(
   originalModel: string,
-  { emitReasoning = true }: { emitReasoning?: boolean } = {},
+  {
+    emitReasoning = true,
+    state,
+    deferEmptyFailure = false,
+  }: ResponsesStreamTransformerOptions = {},
 ): TransformStream<Uint8Array, string> {
-  let sequence = 0;
-  let outputIndex = -1;
+  const streamState = state ?? createResponsesStreamState();
+  streamState.emptyFailureMessage = undefined;
 
-  const responseId = `resp_${Date.now()}`;
-  const createdAt = Math.floor(Date.now() / 1000);
+  const { responseId, createdAt } = streamState;
 
   // A snapshot of the response we publish in `response.created` /
   // `response.in_progress` / `response.completed`. We mutate `output` /
@@ -55,8 +142,8 @@ export function createResponsesStreamTransformer(
     created_at: createdAt,
     status: "in_progress",
     model: originalModel,
-    output: [],
-    usage: undefined,
+    output: streamState.output,
+    usage: streamState.usage,
     error: null,
     conversation_id: null,
   };
@@ -99,12 +186,11 @@ export function createResponsesStreamTransformer(
   let sawAnyChoice = false;
   const observedDeltaKeys = new Set<string>();
   let finishReason: string | null = null;
-  let usage: ResponsesResponse["usage"];
+  let usage: ResponsesResponse["usage"] = streamState.usage;
   let completed = false;
-  let sentInitial = false;
 
   function nextSeq(): number {
-    return sequence++;
+    return streamState.sequence++;
   }
 
   function formatSSE(ev: ResponsesStreamEvent): string {
@@ -112,8 +198,8 @@ export function createResponsesStreamTransformer(
   }
 
   function emitInitial(): string {
-    if (sentInitial) return "";
-    sentInitial = true;
+    if (streamState.sentInitial) return "";
+    streamState.sentInitial = true;
     let out = "";
     out += formatSSE({
       type: "response.created",
@@ -138,7 +224,7 @@ export function createResponsesStreamTransformer(
   }
 
   function openTextBlock(): { intro: string; block: Extract<OpenBlock, { kind: "text" }> } {
-    outputIndex++;
+    const outputIndex = ++streamState.outputIndex;
     const itemId = `msg_${responseId}_${outputIndex}`;
     const block: Extract<OpenBlock, { kind: "text" }> = {
       kind: "text",
@@ -179,7 +265,7 @@ export function createResponsesStreamTransformer(
     intro: string;
     block: Extract<OpenBlock, { kind: "reasoning" }>;
   } {
-    outputIndex++;
+    const outputIndex = ++streamState.outputIndex;
     const itemId = `rs_${responseId}_${outputIndex}`;
     const block: Extract<OpenBlock, { kind: "reasoning" }> = {
       kind: "reasoning",
@@ -306,6 +392,7 @@ export function createResponsesStreamTransformer(
     out += closeBlock();
     responseSnapshot.status = "completed";
     if (usage) {
+      streamState.usage = usage;
       responseSnapshot.usage = usage;
     }
     out += formatSSE({
@@ -319,16 +406,20 @@ export function createResponsesStreamTransformer(
 
   function emitFailure(message: string): string {
     let out = closeBlock();
-    responseSnapshot.status = "failed";
     if (usage) {
+      streamState.usage = usage;
       responseSnapshot.usage = usage;
     }
-    responseSnapshot.error = { code: "server_error", message };
-    out += formatSSE({
-      type: "response.failed",
-      sequence_number: nextSeq(),
-      response: cloneSnapshot(),
-    });
+    streamState.emptyFailureMessage = message;
+    if (!deferEmptyFailure) {
+      responseSnapshot.status = "failed";
+      responseSnapshot.error = { code: "server_error", message };
+      out += formatSSE({
+        type: "response.failed",
+        sequence_number: nextSeq(),
+        response: cloneSnapshot(),
+      });
+    }
     completed = true;
     return out;
   }
@@ -393,7 +484,7 @@ export function createResponsesStreamTransformer(
         // be defensive.)
         out += closeBlock();
       }
-      outputIndex++;
+      const outputIndex = ++streamState.outputIndex;
       const itemId = `fc_${responseId}_${outputIndex}`;
       const callId = delta.id || `call_${Date.now()}_${index}`;
       const name = delta.function?.name ?? "";
@@ -462,7 +553,7 @@ export function createResponsesStreamTransformer(
 
   function finalizeStream(): string {
     let out = "";
-    if (!sentInitial) out += emitInitial();
+    if (!streamState.sentInitial) out += emitInitial();
     if (!messageStarted) {
       const abnormalFinish =
         finishReason !== null &&
@@ -536,7 +627,7 @@ export function createResponsesStreamTransformer(
         };
 
         let out = "";
-        if (!sentInitial) out += emitInitial();
+        if (!streamState.sentInitial) out += emitInitial();
 
         if (chunk.usage) {
           const reasoningTokens =

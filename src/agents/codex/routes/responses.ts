@@ -7,7 +7,12 @@ import { createResponsesItemIdNormalizer } from "../responses-stream";
 import { CopilotUpstreamError } from "../../../copilot/upstream-error";
 import { convertResponsesToOpenAI } from "../converter/responses-to-openai";
 import { convertOpenAIToResponses } from "../converter/openai-to-responses";
-import { createResponsesStreamTransformer } from "../converter/stream-transformer";
+import {
+  buildResponsesFailureSSEFromState,
+  createResponsesStreamState,
+  createResponsesStreamTransformer,
+  type ResponsesStreamState,
+} from "../converter/stream-transformer";
 import {
   getSupportedReasoningEfforts,
   markModelRequiresChatCompletions,
@@ -110,6 +115,20 @@ function isSubstantiveTransformedChunk(chunk: string): boolean {
     chunk.includes('"type":"response.output_text.delta"') ||
     chunk.includes('"type":"function_call"') ||
     chunk.includes('"type":"response.completed"')
+  );
+}
+
+/**
+ * Flush live reasoning chunks immediately rather than holding them in
+ * `preOutputBuffer` until assistant text or tool calls arrive. Holding
+ * reasoning until the first `function_call` burst causes Codex to miss the
+ * live reasoning phase and receive the completed reasoning simultaneously
+ * with tool-call execution.
+ */
+function isStreamableTransformedChunk(chunk: string): boolean {
+  return (
+    isSubstantiveTransformedChunk(chunk) ||
+    chunk.includes('"type":"response.reasoning_summary_text.delta"')
   );
 }
 
@@ -277,9 +296,14 @@ export function registerResponsesRoute(
           c.header("Cache-Control", "no-cache");
           c.header("Connection", "keep-alive");
 
+          let sharedState: ResponsesStreamState | null = null;
+          let streamedToClient = false;
           let lastFailureChunks: string[] = [];
+          let lastFailureMessage =
+            "Model finished without producing assistant output or tool calls.";
 
           for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx++) {
+            const hasMoreAttempts = attemptIdx + 1 < attempts.length;
             let upstream: Response;
             try {
               upstream =
@@ -296,30 +320,49 @@ export function registerResponsesRoute(
 
             if (!upstream.body) continue;
 
+            const attemptState: ResponsesStreamState = streamedToClient
+              ? (sharedState ?? createResponsesStreamState())
+              : createResponsesStreamState();
+            sharedState = attemptState;
+
             const reader = upstream.body
-              .pipeThrough(createResponsesStreamTransformer(originalModel, { emitReasoning }))
+              .pipeThrough(
+                createResponsesStreamTransformer(originalModel, {
+                  emitReasoning,
+                  state: attemptState,
+                  deferEmptyFailure: hasMoreAttempts,
+                }),
+              )
               .getReader();
 
             const preOutputBuffer: string[] = [];
-            let flushed = false;
+            let sawSubstantiveOutput = false;
             let sawFailure = false;
 
             try {
               while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
-                if (flushed) {
+                if (isSubstantiveTransformedChunk(value)) {
+                  sawSubstantiveOutput = true;
+                }
+                if (value.includes('"type":"response.failed"')) {
+                  sawFailure = true;
+                  if (streamedToClient) {
+                    await s.write(value);
+                  } else {
+                    preOutputBuffer.push(value);
+                  }
+                  continue;
+                }
+                if (streamedToClient) {
                   await s.write(value);
                   continue;
                 }
 
                 preOutputBuffer.push(value);
-                if (value.includes('"type":"response.failed"')) {
-                  sawFailure = true;
-                  continue;
-                }
-                if (isSubstantiveTransformedChunk(value)) {
-                  flushed = true;
+                if (isStreamableTransformedChunk(value)) {
+                  streamedToClient = true;
                   for (const buffered of preOutputBuffer) {
                     await s.write(buffered);
                   }
@@ -328,17 +371,21 @@ export function registerResponsesRoute(
               }
             } catch (error) {
               console.error("[Codex Responses Route] ChatCompletions stream error:", error);
-              if (flushed) return;
+              if (streamedToClient) return;
               sawFailure = true;
             } finally {
               reader.releaseLock();
             }
 
-            if (flushed) {
+            if (attemptState.emptyFailureMessage) {
+              sawFailure = true;
+              lastFailureMessage = attemptState.emptyFailureMessage;
+            }
+
+            if (sawSubstantiveOutput) {
               return;
             }
 
-            lastFailureChunks = preOutputBuffer;
             if (!sawFailure) {
               for (const buffered of preOutputBuffer) {
                 await s.write(buffered);
@@ -346,16 +393,45 @@ export function registerResponsesRoute(
               return;
             }
 
-            if (attemptIdx + 1 < attempts.length) {
+            if (!streamedToClient) {
+              if (!hasMoreAttempts) {
+                lastFailureChunks = preOutputBuffer;
+              }
+              sharedState = null;
+            } else if (!hasMoreAttempts) {
+              // Final attempt already emitted `response.failed` directly to the stream.
+              return;
+            }
+
+            if (hasMoreAttempts) {
               console.warn(
                 `[Codex Responses Route] Empty ChatCompletions stream for model=${originalModel} (attempt ${attemptIdx + 1}/${attempts.length}); retrying with fallback parameters`,
               );
             }
           }
 
-          for (const chunk of lastFailureChunks) {
-            await s.write(chunk);
+          if (streamedToClient) {
+            const finalState = sharedState ?? createResponsesStreamState();
+            await s.write(
+              buildResponsesFailureSSEFromState(originalModel, finalState, lastFailureMessage),
+            );
+            return;
           }
+
+          if (lastFailureChunks.length > 0) {
+            for (const chunk of lastFailureChunks) {
+              await s.write(chunk);
+            }
+            return;
+          }
+
+          await s.write(
+            buildResponsesFailureSSEFromState(
+              originalModel,
+              createResponsesStreamState(),
+              lastFailureMessage,
+            ),
+          );
         });
       }
 
