@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   ResponsesRequestError,
   convertResponsesToOpenAI,
+  convertResponsesToOpenAIWithMapping,
 } from "../converter/responses-to-openai";
+import { restoreResponsesToolCallName } from "../converter/tool-converter";
 import type { ResponsesRequest } from "../converter/types";
 
 describe("convertResponsesToOpenAI", () => {
@@ -246,7 +248,7 @@ describe("convertResponsesToOpenAI", () => {
     ]);
   });
 
-  it("drops namespace and tool_search tools and deduplicates function names for ChatCompletions", () => {
+  it("flattens namespace tools, drops tool_search, and deduplicates function names for ChatCompletions", () => {
     const req = {
       model: "gemini-4-hydrogen",
       input: "hi",
@@ -257,13 +259,68 @@ describe("convertResponsesToOpenAI", () => {
           name: "mcp",
           tools: [{ type: "function", name: "mcp__read", description: "read" }],
         },
+        {
+          type: "namespace",
+          name: "mcp__agent_channel",
+          tools: [
+            {
+              type: "function",
+              name: "channel_status",
+              description: "Inspect status",
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+        },
+        {
+          type: "namespace",
+          name: "mcp__cua_repl",
+          tools: [{ type: "function", name: "js", description: "cua js" }],
+        },
+        {
+          type: "namespace",
+          name: "mcp__node_repl",
+          tools: [{ type: "function", name: "js", description: "node js" }],
+        },
         { type: "function", name: "exec_command", description: "run" },
         { type: "function", name: "exec_command", description: "dup" },
       ],
     } as unknown as ResponsesRequest;
 
-    const result = convertResponsesToOpenAI(req);
+    const { request: result, toolNameMapping } =
+      convertResponsesToOpenAIWithMapping(req);
     expect(result.tools).toEqual([
+      {
+        type: "function",
+        function: {
+          name: "mcp__read",
+          description: "read",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "mcp__agent_channel__channel_status",
+          description: "Inspect status",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "mcp__cua_repl__js",
+          description: "cua js",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "mcp__node_repl__js",
+          description: "node js",
+          parameters: { type: "object", properties: {} },
+        },
+      },
       {
         type: "function",
         function: {
@@ -273,6 +330,110 @@ describe("convertResponsesToOpenAI", () => {
         },
       },
     ]);
+    expect(
+      restoreResponsesToolCallName(
+        "mcp__agent_channel__channel_status",
+        toolNameMapping,
+      ),
+    ).toEqual({ namespace: "mcp__agent_channel", name: "channel_status" });
+    expect(
+      restoreResponsesToolCallName("mcp__cua_repl__js", toolNameMapping),
+    ).toEqual({ namespace: "mcp__cua_repl", name: "js" });
+    expect(
+      restoreResponsesToolCallName("mcp__node_repl__js", toolNameMapping),
+    ).toEqual({ namespace: "mcp__node_repl", name: "js" });
+    expect(
+      restoreResponsesToolCallName("exec_command", toolNameMapping),
+    ).toEqual({ name: "exec_command" });
+  });
+
+  it("flattens namespaced function_call history items and tool_choice to match flattened tool declarations", () => {
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: [
+        { role: "user", content: "check channel" },
+        {
+          type: "function_call",
+          call_id: "call_ch_1",
+          namespace: "mcp__agent_channel",
+          name: "channel_status",
+          arguments: "{}",
+        },
+        {
+          type: "function_call_output",
+          call_id: "call_ch_1",
+          output: '{"ok":true}',
+        },
+        { role: "user", content: "check again" },
+      ],
+      tools: [
+        {
+          type: "namespace",
+          name: "mcp__agent_channel",
+          tools: [
+            {
+              type: "function",
+              name: "channel_status",
+              description: "Inspect status",
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+        },
+      ],
+      tool_choice: {
+        type: "function",
+        namespace: "mcp__agent_channel",
+        name: "channel_status",
+      },
+    };
+
+    const result = convertResponsesToOpenAI(req);
+    expect(result.messages[1]).toEqual({
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        {
+          id: "call_ch_1",
+          type: "function",
+          function: {
+            name: "mcp__agent_channel__channel_status",
+            arguments: "{}",
+          },
+        },
+      ],
+    });
+    expect(result.tool_choice).toEqual({
+      type: "function",
+      function: { name: "mcp__agent_channel__channel_status" },
+    });
+  });
+
+  it("avoids name collisions between flattened namespace tools and top-level function tools", () => {
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: "hi",
+      tools: [
+        {
+          type: "namespace",
+          name: "mcp",
+          tools: [{ type: "function", name: "read", description: "ns read" }],
+        },
+        { type: "function", name: "mcp__read", description: "top-level read" },
+      ],
+    };
+
+    const { request: result, toolNameMapping } =
+      convertResponsesToOpenAIWithMapping(req);
+    expect(result.tools?.map((t) => t.function.name)).toEqual([
+      "mcp__read_2",
+      "mcp__read",
+    ]);
+    expect(restoreResponsesToolCallName("mcp__read_2", toolNameMapping)).toEqual(
+      { namespace: "mcp", name: "read" },
+    );
+    expect(restoreResponsesToolCallName("mcp__read", toolNameMapping)).toEqual({
+      name: "mcp__read",
+    });
   });
 
   it("stringifies multimodal array function_call_output (e.g. view_image) into string tool content", () => {
@@ -520,6 +681,143 @@ describe("convertResponsesToOpenAI", () => {
         content: "Success. Updated files.",
       },
       { role: "user", content: "verify" },
+    ]);
+  });
+
+  it("caps flattened namespace tool names to 64 characters and round-trips long names cleanly", () => {
+    const longNamespace = "mcp__github_enterprise_server";
+    const longToolName = "list_pull_request_review_comments_for_repository";
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: [
+        { role: "user", content: "list review comments" },
+        {
+          type: "function_call",
+          call_id: "call_long_1",
+          namespace: longNamespace,
+          name: longToolName,
+          arguments: "{}",
+        },
+        { type: "function_call_output", call_id: "call_long_1", output: "[]" },
+      ],
+      tools: [
+        {
+          type: "namespace",
+          name: longNamespace,
+          tools: [
+            {
+              type: "function",
+              name: longToolName,
+              description: "List PR review comments",
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+        },
+      ],
+      tool_choice: {
+        type: "function",
+        namespace: longNamespace,
+        name: longToolName,
+      },
+    };
+
+    const { request, toolNameMapping } = convertResponsesToOpenAIWithMapping(req);
+    const flatName = request.tools?.[0]?.function.name ?? "";
+    expect(flatName.length).toBeLessThanOrEqual(64);
+    expect(flatName).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    expect(request.tool_choice).toEqual({
+      type: "function",
+      function: { name: flatName },
+    });
+    const assistantMsg = request.messages.find((m) => m.role === "assistant");
+    expect(assistantMsg?.tool_calls?.[0]?.function.name).toBe(flatName);
+    expect(restoreResponsesToolCallName(flatName, toolNameMapping)).toEqual({
+      namespace: longNamespace,
+      name: longToolName,
+    });
+  });
+
+  it("sanitizes namespaces containing dots or slashes and restores the exact original namespace", () => {
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: [{ role: "user", content: "run tools" }],
+      tools: [
+        {
+          type: "namespace",
+          name: "com.acme/mcp.v1",
+          tools: [
+            {
+              type: "function",
+              name: "search/docs.list",
+              description: "Search docs",
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+        },
+      ],
+    };
+
+    const { request, toolNameMapping } = convertResponsesToOpenAIWithMapping(req);
+    const flatName = request.tools?.[0]?.function.name ?? "";
+    expect(flatName).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    expect(restoreResponsesToolCallName(flatName, toolNameMapping)).toEqual({
+      namespace: "com.acme/mcp.v1",
+      name: "search/docs.list",
+    });
+  });
+
+  it("respects reserved top-level names and strips defer_loading for empty-name namespace groups", () => {
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "namespace",
+          name: "   ",
+          tools: [
+            {
+              type: "function",
+              name: "shared_tool",
+              description: "from empty namespace",
+              parameters: { type: "object", properties: {} },
+              defer_loading: true,
+            },
+            {
+              type: "function",
+              name: "unique_ns_tool",
+              description: "unique child",
+              parameters: { type: "object", properties: {} },
+              defer_loading: true,
+            },
+          ],
+        },
+        {
+          type: "function",
+          name: "shared_tool",
+          description: "from top level",
+          parameters: { type: "object", properties: {} },
+        },
+      ],
+    };
+
+    const { request } = convertResponsesToOpenAIWithMapping(req);
+    expect(request.tools).toEqual([
+      {
+        type: "function",
+        function: {
+          name: "unique_ns_tool",
+          description: "unique child",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "shared_tool",
+          description: "from top level",
+          parameters: { type: "object", properties: {} },
+        },
+      },
     ]);
   });
 });

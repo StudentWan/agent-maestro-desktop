@@ -5,7 +5,9 @@ import type {
 } from "../../../copilot/types";
 import {
   convertResponsesToolChoiceToOpenAI,
-  convertResponsesToolsToOpenAI,
+  convertResponsesToolsToOpenAIWithMapping,
+  resolveFlatToolName,
+  type ToolNameMapping,
 } from "./tool-converter";
 import type {
   ResponsesContentPart,
@@ -54,10 +56,10 @@ export class ResponsesRequestError extends Error {
  *     surface a `reasoning_effort` field on ChatCompletions, so we leave
  *     it out of the request and rely on the model's default behaviour.
  */
-export function convertResponsesToOpenAI(
+export function convertResponsesToOpenAIWithMapping(
   request: ResponsesRequest,
   options?: { reasoningEffort?: string },
-): CopilotCompletionRequest {
+): { request: CopilotCompletionRequest; toolNameMapping: ToolNameMapping } {
   if (request.previous_response_id) {
     throw new ResponsesRequestError(
       "previous_response_id is not supported by this proxy — Agent Maestro Desktop is stateless. Disable Codex's stored-conversation mode.",
@@ -69,6 +71,11 @@ export function convertResponsesToOpenAI(
     );
   }
 
+  // Convert tools first so namespaced function_call history items use the
+  // exact same flattened names as the tool declarations sent upstream.
+  const { tools, mapping: toolNameMapping } =
+    convertResponsesToolsToOpenAIWithMapping(request.tools);
+
   const messages: CopilotMessage[] = [];
 
   // Top-level `instructions` becomes a leading system message. Codex sends
@@ -78,7 +85,7 @@ export function convertResponsesToOpenAI(
   }
 
   const items = normalizeInput(request.input);
-  appendInputItems(messages, items);
+  appendInputItems(messages, items, toolNameMapping);
 
   // If after flattening we somehow ended up with zero messages, emit a
   // placeholder user turn rather than 400'ing — matches Claude's converter
@@ -106,16 +113,25 @@ export function convertResponsesToOpenAI(
     result.reasoning_effort = options.reasoningEffort;
   }
 
-  const tools = convertResponsesToolsToOpenAI(request.tools);
   if (tools && tools.length > 0) {
     result.tools = tools;
-    const toolChoice = convertResponsesToolChoiceToOpenAI(request.tool_choice);
+    const toolChoice = convertResponsesToolChoiceToOpenAI(
+      request.tool_choice,
+      toolNameMapping,
+    );
     if (toolChoice !== undefined) {
       result.tool_choice = toolChoice;
     }
   }
 
-  return result;
+  return { request: result, toolNameMapping };
+}
+
+export function convertResponsesToOpenAI(
+  request: ResponsesRequest,
+  options?: { reasoningEffort?: string },
+): CopilotCompletionRequest {
+  return convertResponsesToOpenAIWithMapping(request, options).request;
 }
 
 /**
@@ -159,6 +175,7 @@ type ToolOutputInputItem =
 function appendInputItems(
   messages: CopilotMessage[],
   items: ResponsesInputItem[],
+  toolNameMapping: ToolNameMapping,
 ): void {
   const outputIndicesByCallId = new Map<string, number[]>();
   for (let idx = 0; idx < items.length; idx++) {
@@ -228,10 +245,15 @@ function appendInputItems(
         }
         usedIdsInBatch.add(effectiveCallId);
 
-        const toolName =
+        const rawToolName =
           typeof callItem.name === "string" && callItem.name.trim().length > 0
             ? callItem.name.trim()
             : "unknown_tool";
+        const toolName = resolveFlatToolName(
+          rawToolName,
+          callItem.namespace,
+          toolNameMapping,
+        );
         const toolArguments =
           callItem.type === "custom_tool_call"
             ? serializeCustomToolInput(callItem.input)

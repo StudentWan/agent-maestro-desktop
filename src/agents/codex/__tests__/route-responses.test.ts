@@ -115,7 +115,7 @@ describe("codex responses route", () => {
       }),
     } as unknown as Response;
 
-    const createResponseStream = vi.fn().mockResolvedValue(upstream);
+    const createResponseStream = vi.fn().mockResolvedValue({ response: upstream });
     registerResponsesRoute(app, () => makeClient({ createResponseStream }));
 
     const res = await app.request("/codex/v1/responses", {
@@ -231,7 +231,7 @@ describe("codex responses route", () => {
       }),
     );
     const app = new Hono();
-    const createResponseStream = vi.fn().mockResolvedValue(upstream);
+    const createResponseStream = vi.fn().mockResolvedValue({ response: upstream });
     registerResponsesRoute(app, () => makeClient({ createResponseStream }));
 
     const res = await app.request("/codex/v1/responses", {
@@ -1113,5 +1113,315 @@ describe("codex responses route", () => {
       { type: "reasoning", summary: [{ type: "summary_text", text: "attempt 1 thought" }] },
       { type: "reasoning", summary: [{ type: "summary_text", text: "attempt 2 thought" }] },
     ]);
+  });
+
+  it("flattens MCP namespace tools for Gemini ChatCompletions and restores namespace + name in streamed function_call events", async () => {
+    const chunk = {
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: "call_ch_1",
+                type: "function",
+                function: {
+                  name: "mcp__agent_channel__channel_status",
+                  arguments: "{}",
+                },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    };
+    const chatCompletionStream = vi.fn().mockResolvedValue(
+      new Response(
+        new TextEncoder().encode(
+          "data: " + JSON.stringify(chunk) + "\n\ndata: [DONE]\n\n",
+        ),
+      ),
+    );
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: "check agent-channel status",
+        stream: true,
+        tools: [
+          { type: "function", name: "exec_command", description: "run cmd" },
+          {
+            type: "namespace",
+            name: "mcp__agent_channel",
+            tools: [
+              {
+                type: "function",
+                name: "channel_status",
+                description: "Inspect channel status",
+                parameters: { type: "object", properties: {} },
+              },
+            ],
+          },
+          {
+            type: "namespace",
+            name: "mcp__node_repl",
+            tools: [{ type: "function", name: "js", description: "node js" }],
+          },
+          {
+            type: "namespace",
+            name: "mcp__cua_repl",
+            tools: [{ type: "function", name: "js", description: "cua js" }],
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(chatCompletionStream).toHaveBeenCalledTimes(1);
+    const forwardedTools = chatCompletionStream.mock.calls[0][0].tools;
+    expect(
+      forwardedTools.map((t: { function: { name: string } }) => t.function.name),
+    ).toEqual([
+      "exec_command",
+      "mcp__agent_channel__channel_status",
+      "mcp__node_repl__js",
+      "mcp__cua_repl__js",
+    ]);
+
+    const events = (await res.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)));
+
+    const added = events.find((e) => e.type === "response.output_item.added");
+    const done = events.find((e) => e.type === "response.output_item.done");
+    const completed = events.find((e) => e.type === "response.completed");
+    expect(added?.item).toMatchObject({
+      type: "function_call",
+      call_id: "call_ch_1",
+      name: "channel_status",
+      namespace: "mcp__agent_channel",
+    });
+    expect(done?.item).toMatchObject({
+      type: "function_call",
+      call_id: "call_ch_1",
+      name: "channel_status",
+      namespace: "mcp__agent_channel",
+      arguments: "{}",
+    });
+    expect(completed?.response.output[0]).toMatchObject({
+      type: "function_call",
+      call_id: "call_ch_1",
+      name: "channel_status",
+      namespace: "mcp__agent_channel",
+      arguments: "{}",
+    });
+  });
+
+  it("restores namespace + name in non-streaming Gemini ChatCompletions responses", async () => {
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "chatcmpl-ns",
+      object: "chat.completion",
+      created: 1700000000,
+      model: "gemini-4-neon",
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_js_1",
+                type: "function",
+                function: { name: "mcp__node_repl__js", arguments: '{"code":"1+1"}' },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    });
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion, chatCompletionStream: vi.fn() },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: "eval 1+1",
+        stream: false,
+        tools: [
+          {
+            type: "namespace",
+            name: "mcp__node_repl",
+            tools: [{ type: "function", name: "js", description: "node js" }],
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.output[0]).toMatchObject({
+      type: "function_call",
+      call_id: "call_js_1",
+      name: "js",
+      namespace: "mcp__node_repl",
+      arguments: '{"code":"1+1"}',
+    });
+  });
+
+  it("restores namespace + name in streamed native /responses events for non-OpenAI models (e.g. mai-code-2-flash)", async () => {
+    const { fetchAvailableCodexModels, resetCodexModelRoutingCache } = await import("../models");
+    resetCodexModelRoutingCache();
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: () =>
+          Promise.resolve(
+            JSON.stringify({
+              data: [
+                {
+                  id: "mai-code-2-flash",
+                  name: "MAI Code 2 Flash",
+                  supported_endpoints: ["/responses"],
+                  capabilities: { type: "chat" },
+                },
+              ],
+            }),
+          ),
+      }),
+    );
+    await fetchAvailableCodexModels({
+      getTokenBundle: vi.fn().mockResolvedValue({
+        token: "jwt",
+        expiresAt: Math.floor(Date.now() / 1000) + 1800,
+        baseUrl: "https://api.individual.githubcopilot.com",
+      }),
+    } as never);
+    vi.stubGlobal("fetch", origFetch);
+
+    const upstreamEvents = [
+      { type: "response.created", response: { id: "resp_m", output: [] } },
+      {
+        type: "response.output_item.added",
+        output_index: 0,
+        item: {
+          id: "fc_1",
+          type: "function_call",
+          call_id: "call_m1",
+          name: "mcp__agent_channel__channel_status",
+          arguments: "",
+          status: "in_progress",
+        },
+      },
+      {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          id: "fc_2",
+          type: "function_call",
+          call_id: "call_m1",
+          name: "mcp__agent_channel__channel_status",
+          arguments: "{}",
+          status: "completed",
+        },
+      },
+      {
+        type: "response.completed",
+        response: {
+          id: "resp_m",
+          output: [
+            {
+              id: "fc_3",
+              type: "function_call",
+              call_id: "call_m1",
+              name: "mcp__agent_channel__channel_status",
+              arguments: "{}",
+              status: "completed",
+            },
+          ],
+        },
+      },
+    ];
+    const upstreamSse = upstreamEvents
+      .map((ev, i) => "event: " + ev.type + "\ndata: " + JSON.stringify({ ...ev, sequence_number: i }) + "\n\n")
+      .join("");
+    const { flattenResponsesTools } = await import("../converter/tool-converter");
+    const { mapping: toolNameMapping } = flattenResponsesTools([
+      {
+        type: "namespace",
+        name: "mcp__agent_channel",
+        tools: [{ type: "function", name: "channel_status", parameters: {} }],
+      },
+    ]);
+    const createResponseStream = vi.fn().mockResolvedValue({
+      response: new Response(new TextEncoder().encode(upstreamSse)),
+      toolNameMapping,
+    });
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({ createResponseStream }),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream: vi.fn() },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "mai-code-2-flash",
+        input: "check status",
+        stream: true,
+        tools: [
+          {
+            type: "namespace",
+            name: "mcp__agent_channel",
+            tools: [{ type: "function", name: "channel_status", parameters: {} }],
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const events = (await res.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)));
+    expect(events[1].item).toMatchObject({
+      id: "fc_1",
+      name: "channel_status",
+      namespace: "mcp__agent_channel",
+    });
+    expect(events[2].item).toMatchObject({
+      id: "fc_1",
+      name: "channel_status",
+      namespace: "mcp__agent_channel",
+    });
+    expect(events[3].response.output[0]).toMatchObject({
+      id: "fc_1",
+      name: "channel_status",
+      namespace: "mcp__agent_channel",
+    });
+    resetCodexModelRoutingCache();
   });
 });

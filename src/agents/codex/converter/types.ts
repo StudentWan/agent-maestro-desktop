@@ -101,19 +101,39 @@ export type ResponsesContentPart =
       detail?: "low" | "high" | "auto";
     };
 
-export interface ResponsesTool {
+export interface ResponsesFunctionTool {
   type: "function";
   name: string;
   description?: string;
   parameters?: Record<string, unknown>;
   strict?: boolean;
+  defer_loading?: boolean;
 }
+
+export interface ResponsesNamespaceTool {
+  type: "namespace";
+  name: string;
+  description?: string;
+  tools: ResponsesFunctionTool[];
+}
+
+export type ResponsesTool =
+  | ResponsesFunctionTool
+  | ResponsesNamespaceTool
+  | {
+      type: string;
+      name?: string;
+      description?: string;
+      parameters?: Record<string, unknown>;
+      tools?: unknown[];
+      [key: string]: unknown;
+    };
 
 export type ResponsesToolChoice =
   | "auto"
   | "none"
   | "required"
-  | { type: "function"; name: string };
+  | { type: "function"; name: string; namespace?: string };
 
 // ---------- Response shapes (non-streaming) ----------
 
@@ -150,6 +170,7 @@ export type ResponsesOutputItem =
       type: "function_call";
       call_id: string;
       name: string;
+      namespace?: string;
       arguments: string;
       status: "completed";
     }
