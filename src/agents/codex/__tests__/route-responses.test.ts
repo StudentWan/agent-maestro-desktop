@@ -115,7 +115,7 @@ describe("codex responses route", () => {
       }),
     } as unknown as Response;
 
-    const createResponseStream = vi.fn().mockResolvedValue(upstream);
+    const createResponseStream = vi.fn().mockResolvedValue({ response: upstream });
     registerResponsesRoute(app, () => makeClient({ createResponseStream }));
 
     const res = await app.request("/codex/v1/responses", {
@@ -231,7 +231,7 @@ describe("codex responses route", () => {
       }),
     );
     const app = new Hono();
-    const createResponseStream = vi.fn().mockResolvedValue(upstream);
+    const createResponseStream = vi.fn().mockResolvedValue({ response: upstream });
     registerResponsesRoute(app, () => makeClient({ createResponseStream }));
 
     const res = await app.request("/codex/v1/responses", {
@@ -1366,9 +1366,18 @@ describe("codex responses route", () => {
     const upstreamSse = upstreamEvents
       .map((ev, i) => "event: " + ev.type + "\ndata: " + JSON.stringify({ ...ev, sequence_number: i }) + "\n\n")
       .join("");
-    const createResponseStream = vi.fn().mockResolvedValue(
-      new Response(new TextEncoder().encode(upstreamSse)),
-    );
+    const { flattenResponsesTools } = await import("../converter/tool-converter");
+    const { mapping: toolNameMapping } = flattenResponsesTools([
+      {
+        type: "namespace",
+        name: "mcp__agent_channel",
+        tools: [{ type: "function", name: "channel_status", parameters: {} }],
+      },
+    ]);
+    const createResponseStream = vi.fn().mockResolvedValue({
+      response: new Response(new TextEncoder().encode(upstreamSse)),
+      toolNameMapping,
+    });
 
     const app = new Hono();
     registerResponsesRoute(app, () => ({

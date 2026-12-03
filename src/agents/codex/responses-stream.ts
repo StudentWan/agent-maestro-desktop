@@ -8,6 +8,11 @@ import {
 /**
  * Restore original Responses `{ name, namespace }` on any `function_call` item
  * whose name was flattened to satisfy a non-OpenAI upstream endpoint.
+ *
+ * Only `function_call` items carry flattened namespace tool names (Codex's
+ * `type: "namespace"` groups only contain `type: "function"` tools, and
+ * `response.function_call_arguments.done` events identify the call by
+ * `item_id`/`output_index` without a `namespace` field).
  */
 export function restoreFunctionCallNamespaceInItem(
   item: Record<string, unknown>,

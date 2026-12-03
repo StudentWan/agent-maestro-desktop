@@ -683,4 +683,141 @@ describe("convertResponsesToOpenAI", () => {
       { role: "user", content: "verify" },
     ]);
   });
+
+  it("caps flattened namespace tool names to 64 characters and round-trips long names cleanly", () => {
+    const longNamespace = "mcp__github_enterprise_server";
+    const longToolName = "list_pull_request_review_comments_for_repository";
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: [
+        { role: "user", content: "list review comments" },
+        {
+          type: "function_call",
+          call_id: "call_long_1",
+          namespace: longNamespace,
+          name: longToolName,
+          arguments: "{}",
+        },
+        { type: "function_call_output", call_id: "call_long_1", output: "[]" },
+      ],
+      tools: [
+        {
+          type: "namespace",
+          name: longNamespace,
+          tools: [
+            {
+              type: "function",
+              name: longToolName,
+              description: "List PR review comments",
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+        },
+      ],
+      tool_choice: {
+        type: "function",
+        namespace: longNamespace,
+        name: longToolName,
+      },
+    };
+
+    const { request, toolNameMapping } = convertResponsesToOpenAIWithMapping(req);
+    const flatName = request.tools?.[0]?.function.name ?? "";
+    expect(flatName.length).toBeLessThanOrEqual(64);
+    expect(flatName).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    expect(request.tool_choice).toEqual({
+      type: "function",
+      function: { name: flatName },
+    });
+    const assistantMsg = request.messages.find((m) => m.role === "assistant");
+    expect(assistantMsg?.tool_calls?.[0]?.function.name).toBe(flatName);
+    expect(restoreResponsesToolCallName(flatName, toolNameMapping)).toEqual({
+      namespace: longNamespace,
+      name: longToolName,
+    });
+  });
+
+  it("sanitizes namespaces containing dots or slashes and restores the exact original namespace", () => {
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: [{ role: "user", content: "run tools" }],
+      tools: [
+        {
+          type: "namespace",
+          name: "com.acme/mcp.v1",
+          tools: [
+            {
+              type: "function",
+              name: "search/docs.list",
+              description: "Search docs",
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+        },
+      ],
+    };
+
+    const { request, toolNameMapping } = convertResponsesToOpenAIWithMapping(req);
+    const flatName = request.tools?.[0]?.function.name ?? "";
+    expect(flatName).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    expect(restoreResponsesToolCallName(flatName, toolNameMapping)).toEqual({
+      namespace: "com.acme/mcp.v1",
+      name: "search/docs.list",
+    });
+  });
+
+  it("respects reserved top-level names and strips defer_loading for empty-name namespace groups", () => {
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: [{ role: "user", content: "hi" }],
+      tools: [
+        {
+          type: "namespace",
+          name: "   ",
+          tools: [
+            {
+              type: "function",
+              name: "shared_tool",
+              description: "from empty namespace",
+              parameters: { type: "object", properties: {} },
+              defer_loading: true,
+            },
+            {
+              type: "function",
+              name: "unique_ns_tool",
+              description: "unique child",
+              parameters: { type: "object", properties: {} },
+              defer_loading: true,
+            },
+          ],
+        },
+        {
+          type: "function",
+          name: "shared_tool",
+          description: "from top level",
+          parameters: { type: "object", properties: {} },
+        },
+      ],
+    };
+
+    const { request } = convertResponsesToOpenAIWithMapping(req);
+    expect(request.tools).toEqual([
+      {
+        type: "function",
+        function: {
+          name: "unique_ns_tool",
+          description: "unique child",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "shared_tool",
+          description: "from top level",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+    ]);
+  });
 });

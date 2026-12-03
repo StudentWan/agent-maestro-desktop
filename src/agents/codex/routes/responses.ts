@@ -2,10 +2,7 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import { stream } from "hono/streaming";
 import type { CopilotClient } from "../../../copilot/client";
-import {
-  buildNativeResponsesToolNameMapping,
-  type CopilotResponsesClient,
-} from "../responses-client";
+import type { CopilotResponsesClient } from "../responses-client";
 import { createResponsesItemIdNormalizer } from "../responses-stream";
 import { CopilotUpstreamError } from "../../../copilot/upstream-error";
 import { convertResponsesToOpenAIWithMapping } from "../converter/responses-to-openai";
@@ -467,7 +464,8 @@ export function registerResponsesRoute(
 
     const handleViaNativeResponses = async () => {
       if (isStream) {
-        const upstream = await services.responses.createResponseStream(requestBody);
+        const { response: upstream, toolNameMapping: nativeToolNameMapping } =
+          await services.responses.createResponseStream(requestBody);
 
         if (!upstream.body) {
           return c.json(
@@ -488,8 +486,6 @@ export function registerResponsesRoute(
         const inputEstimate = Math.ceil(JSON.stringify(requestBody).length / 6);
         c.set("loggedInputTokens", inputEstimate);
 
-        const nativeToolNameMapping =
-          buildNativeResponsesToolNameMapping(requestBody);
         const reader = upstream.body
           .pipeThrough(
             createResponsesItemIdNormalizer({

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { CopilotTool } from "../../../copilot/types";
 import type {
   ResponsesFunctionTool,
@@ -25,6 +26,13 @@ export interface ToolNameMapping {
 
 const NAMESPACE_KEY_SEP = "\0";
 const FLAT_TOOL_SEPARATOR = "__";
+/**
+ * OpenAI / Copilot / Gemini function-name validators reject names longer than
+ * 64 characters. Keep flattened names strictly within this limit while
+ * preserving reversibility through `ToolNameMapping`.
+ */
+export const MAX_FLATTENED_TOOL_NAME_LENGTH = 64;
+const HIGH_TOOL_COUNT_WARNING_THRESHOLD = 128;
 
 function namespaceKey(namespace: string, name: string): string {
   return `${namespace}${NAMESPACE_KEY_SEP}${name}`;
@@ -39,10 +47,19 @@ function sanitizeToolNameSegment(segment: string): string {
   return cleaned.length > 0 ? cleaned : "tool";
 }
 
-export function buildFlattenedToolName(
-  namespace: string,
-  toolName: string,
-): string {
+/**
+ * Fit a candidate function name within `MAX_FLATTENED_TOOL_NAME_LENGTH` (64)
+ * using a deterministic 8-hex-char SHA-1 suffix when truncation is needed.
+ */
+function fitFlattenedToolName(candidate: string): string {
+  if (candidate.length <= MAX_FLATTENED_TOOL_NAME_LENGTH) {
+    return candidate;
+  }
+  const hash = createHash("sha1").update(candidate).digest("hex").slice(0, 8);
+  return `${candidate.slice(0, MAX_FLATTENED_TOOL_NAME_LENGTH - 9)}_${hash}`;
+}
+
+function buildRawFlattenedToolName(namespace: string, toolName: string): string {
   const nsSegment = sanitizeToolNameSegment(namespace);
   const nameSegment = sanitizeToolNameSegment(toolName);
   const prefix = `${nsSegment}${FLAT_TOOL_SEPARATOR}`;
@@ -52,20 +69,36 @@ export function buildFlattenedToolName(
   return `${prefix}${nameSegment}`;
 }
 
+export function buildFlattenedToolName(
+  namespace: string,
+  toolName: string,
+): string {
+  return fitFlattenedToolName(buildRawFlattenedToolName(namespace, toolName));
+}
+
 function allocateFlatName(
   namespace: string,
   toolName: string,
-  seenNames: Set<string>,
+  reservedTopLevelNames: ReadonlySet<string>,
+  seenNames: ReadonlySet<string>,
 ): string {
-  const base = buildFlattenedToolName(namespace, toolName);
-  if (!seenNames.has(base)) {
-    return base;
+  const isTaken = (name: string) =>
+    reservedTopLevelNames.has(name) || seenNames.has(name);
+
+  const rawBase = buildRawFlattenedToolName(namespace, toolName);
+  const firstCandidate = fitFlattenedToolName(rawBase);
+  if (!isTaken(firstCandidate)) {
+    return firstCandidate;
   }
+
   let suffix = 2;
-  while (seenNames.has(`${base}_${suffix}`)) {
+  while (true) {
+    const candidate = fitFlattenedToolName(`${rawBase}_${suffix}`);
+    if (!isTaken(candidate)) {
+      return candidate;
+    }
     suffix++;
   }
-  return `${base}_${suffix}`;
 }
 
 export function isEmptyToolNameMapping(
@@ -111,7 +144,7 @@ function isFunctionTool(tool: unknown): tool is ResponsesFunctionTool {
       typeof tool === "object" &&
       (tool as { type?: unknown }).type === "function" &&
       typeof (tool as { name?: unknown }).name === "string" &&
-      ((tool as { name: string }).name.trim().length > 0),
+      (tool as { name: string }).name.trim().length > 0,
   );
 }
 
@@ -148,6 +181,7 @@ export function flattenResponsesTools(tools?: unknown[]): {
   const seenNames = new Set<string>();
   const out: unknown[] = [];
   let changed = false;
+  let flattenedFunctionCount = 0;
 
   for (const tool of tools) {
     if (!tool || typeof tool !== "object") {
@@ -176,25 +210,41 @@ export function flattenResponsesTools(tools?: unknown[]): {
       if (!Array.isArray(typed.tools)) continue;
 
       for (const child of typed.tools) {
-        if (!isFunctionTool(child)) continue;
+        if (!isFunctionTool(child)) {
+          // Non-function children inside a namespace (if any) cannot be mapped
+          // to top-level function declarations on ChatCompletions / non-OpenAI
+          // endpoints; skip them rather than forwarding an unsupported shape.
+          continue;
+        }
+
+        const { defer_loading: _deferLoading, ...rest } = child;
 
         if (!namespace) {
-          if (seenNames.has(child.name)) continue;
+          // Nameless namespace group: respect reserved top-level tools and
+          // strip `defer_loading` just like named namespace children.
+          if (reservedTopLevelNames.has(child.name) || seenNames.has(child.name)) {
+            continue;
+          }
           seenNames.add(child.name);
-          out.push(child);
+          flattenedFunctionCount++;
+          out.push(rest);
           continue;
         }
 
         const key = namespaceKey(namespace, child.name);
         if (toFlat.has(key)) continue;
 
-        const taken = new Set<string>([...reservedTopLevelNames, ...seenNames]);
-        const flatName = allocateFlatName(namespace, child.name, taken);
+        const flatName = allocateFlatName(
+          namespace,
+          child.name,
+          reservedTopLevelNames,
+          seenNames,
+        );
         seenNames.add(flatName);
         toFlat.set(key, flatName);
         toOriginal.set(flatName, { namespace, name: child.name });
+        flattenedFunctionCount++;
 
-        const { defer_loading: _deferLoading, ...rest } = child;
         out.push({
           ...rest,
           name: flatName,
@@ -209,11 +259,18 @@ export function flattenResponsesTools(tools?: unknown[]): {
         continue;
       }
       seenNames.add(tool.name);
+      flattenedFunctionCount++;
       out.push(tool);
       continue;
     }
 
     out.push(tool);
+  }
+
+  if (flattenedFunctionCount > HIGH_TOOL_COUNT_WARNING_THRESHOLD) {
+    console.warn(
+      `[Codex Tools] Flattened tool list contains ${flattenedFunctionCount} functions (above ${HIGH_TOOL_COUNT_WARNING_THRESHOLD}); some upstream providers may reject requests with >${HIGH_TOOL_COUNT_WARNING_THRESHOLD} tools.`,
+    );
   }
 
   return { tools: out, mapping, changed };
@@ -238,12 +295,10 @@ export function convertResponsesToolsToOpenAIWithMapping(
     return { tools: undefined, mapping };
   }
 
+  // `flattenResponsesTools` has already de-duplicated all function names.
   const out: CopilotTool[] = [];
-  const seenNames = new Set<string>();
   for (const tool of flattened) {
     if (!isFunctionTool(tool)) continue;
-    if (seenNames.has(tool.name)) continue;
-    seenNames.add(tool.name);
     out.push({
       type: "function",
       function: {
@@ -257,16 +312,6 @@ export function convertResponsesToolsToOpenAIWithMapping(
     tools: out.length > 0 ? out : undefined,
     mapping,
   };
-}
-
-/**
- * Convert OpenAI Responses-API tool definitions to the OpenAI
- * ChatCompletions tool shape that Copilot accepts.
- */
-export function convertResponsesToolsToOpenAI(
-  tools?: ResponsesTool[],
-): CopilotTool[] | undefined {
-  return convertResponsesToolsToOpenAIWithMapping(tools).tools;
 }
 
 /**

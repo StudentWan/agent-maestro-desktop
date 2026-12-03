@@ -3,6 +3,7 @@ import {
   createResponsesStreamState,
   createResponsesStreamTransformer,
 } from "../converter/stream-transformer";
+import { flattenResponsesTools } from "../converter/tool-converter";
 import type { ResponsesStreamEvent } from "../converter/types";
 
 /**
@@ -374,5 +375,98 @@ describe("createResponsesStreamTransformer", () => {
       { type: "reasoning", summary: [{ type: "summary_text", text: "first thought" }] },
       { type: "function_call", call_id: "call_retry", name: "exec_command" },
     ]);
+  });
+
+  it("restores namespace + name when ChatCompletions streams the tool name in a later chunk", async () => {
+    const { mapping } = flattenResponsesTools([
+      {
+        type: "namespace",
+        name: "mcp__node_repl",
+        tools: [{ type: "function", name: "js", parameters: {} }],
+      },
+    ]);
+
+    const sse = buildCopilotSSE([
+      {
+        choices: [
+          {
+            index: 0,
+            delta: {
+              role: "assistant",
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_late_name",
+                  type: "function",
+                  function: { arguments: '{"code":' },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      },
+      {
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  function: { name: "mcp__node_repl__js", arguments: '"1+1"}' },
+                },
+              ],
+            },
+            finish_reason: "tool_calls",
+          },
+        ],
+      },
+    ]);
+
+    const transformer = createResponsesStreamTransformer("gemini-4-neon", {
+      emitReasoning: true,
+      toolNameMapping: mapping,
+    });
+    const writer = transformer.writable.getWriter();
+    void writer.write(sse).then(() => writer.close());
+
+    const events: ResponsesStreamEvent[] = [];
+    const reader = transformer.readable.getReader();
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (const frame of value.split("\n\n")) {
+        const trimmed = frame.trim();
+        if (!trimmed) continue;
+        const dataLine = trimmed.split("\n").find((l) => l.startsWith("data: "));
+        if (!dataLine) continue;
+        events.push(JSON.parse(dataLine.slice(6)) as ResponsesStreamEvent);
+      }
+    }
+
+    const doneEvent = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.output_item.done" }> =>
+        e.type === "response.output_item.done",
+    );
+    const completed = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.completed" }> =>
+        e.type === "response.completed",
+    );
+    expect(doneEvent?.item).toMatchObject({
+      type: "function_call",
+      call_id: "call_late_name",
+      name: "js",
+      namespace: "mcp__node_repl",
+      arguments: '{"code":"1+1"}',
+    });
+    expect(completed?.response.output[0]).toMatchObject({
+      type: "function_call",
+      call_id: "call_late_name",
+      name: "js",
+      namespace: "mcp__node_repl",
+      arguments: '{"code":"1+1"}',
+    });
   });
 });

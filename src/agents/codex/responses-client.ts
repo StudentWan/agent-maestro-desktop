@@ -94,27 +94,14 @@ export function isOpenAINativeResponsesModel(model: unknown): boolean {
   );
 }
 
-/**
- * Compute the flattened-tool-name mapping that `sanitizeBody` will apply when
- * forwarding a Responses request to a non-OpenAI model (e.g. MAI-Code).
- * Returns `undefined` for OpenAI-native models (which accept `type: "namespace"`
- * natively) or when no `namespace` tools are present.
- */
-export function buildNativeResponsesToolNameMapping(
-  body: unknown,
-): ToolNameMapping | undefined {
-  if (!body || typeof body !== "object") return undefined;
-  const obj = body as Record<string, unknown>;
-  if (isOpenAINativeResponsesModel(obj.model) || !Array.isArray(obj.tools)) {
-    return undefined;
-  }
-  const { mapping } = flattenResponsesTools(obj.tools);
-  return isEmptyToolNameMapping(mapping) ? undefined : mapping;
+export interface ResponsesStreamResult {
+  response: Response;
+  toolNameMapping?: ToolNameMapping;
 }
 
 function flattenInputToolCalls(
   input: unknown,
-  mapping: ToolNameMapping,
+  mapping?: ToolNameMapping,
 ): { input: unknown; changed: boolean } {
   if (!Array.isArray(input)) return { input, changed: false };
   let changed = false;
@@ -143,7 +130,7 @@ function flattenInputToolCalls(
 
 function flattenToolChoice(
   toolChoice: unknown,
-  mapping: ToolNameMapping,
+  mapping?: ToolNameMapping,
 ): { toolChoice: unknown; changed: boolean } {
   if (!toolChoice || typeof toolChoice !== "object" || Array.isArray(toolChoice)) {
     return { toolChoice, changed: false };
@@ -190,6 +177,8 @@ function sanitizeBody(body: unknown): {
   let toolNameMapping: ToolNameMapping | undefined;
   const out: Record<string, unknown> = {};
 
+  const isNonOpenAI = !isOpenAINativeResponsesModel(obj.model);
+
   // Flatten tools first so input history items and tool_choice share the exact
   // same flat names when forwarding to non-OpenAI Responses models.
   let sanitizedTools: unknown = obj.tools;
@@ -209,13 +198,16 @@ function sanitizeBody(body: unknown): {
       out[key] = sanitizedTools;
       continue;
     }
-    if (key === "input" && toolNameMapping) {
+    // Always flatten namespaced history calls and tool_choice for non-OpenAI
+    // models, even when the current request has no namespace tools (e.g. an
+    // MCP server was disabled mid-session or tools were omitted).
+    if (key === "input" && isNonOpenAI) {
       const flattenedInput = flattenInputToolCalls(value, toolNameMapping);
       if (flattenedInput.changed) changed = true;
       out[key] = flattenedInput.input;
       continue;
     }
-    if (key === "tool_choice" && toolNameMapping) {
+    if (key === "tool_choice" && isNonOpenAI) {
       const flattenedChoice = flattenToolChoice(value, toolNameMapping);
       if (flattenedChoice.changed) changed = true;
       out[key] = flattenedChoice.toolChoice;
@@ -240,13 +232,13 @@ export class CopilotResponsesClient {
   }
 
   /**
-   * Forward a streaming Responses request. The caller is responsible for
-   * piping `response.body` through the Responses item ID normalizer before
-   * returning it to Codex. The upstream already speaks native Responses SSE.
+   * Forward a streaming Responses request and return both the upstream SSE
+   * `Response` and the exact `toolNameMapping` produced by `sanitizeBody`, so
+   * the route restores namespaced `function_call` events from the same mapping
+   * without recomputing it.
    */
-  async createResponseStream(body: unknown): Promise<Response> {
-    const { response } = await this.send(body, true);
-    return response;
+  async createResponseStream(body: unknown): Promise<ResponsesStreamResult> {
+    return this.send(body, true);
   }
 
   private async send(
