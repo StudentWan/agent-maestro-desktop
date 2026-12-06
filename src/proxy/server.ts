@@ -7,6 +7,7 @@ import type { AgentPlugin } from "../agents/types";
 import type { RequestLogEntry } from "../shared/types";
 import { createRequestLogger } from "./middleware/request-logger";
 import { registerHealthRoutes } from "./routes/health";
+import { registerChatCompletionsRoute } from "./routes/chat-completions";
 
 /**
  * Plugin-driven proxy server.
@@ -114,6 +115,8 @@ export class ProxyServer {
   private setupRoutes(): void {
     // Cross-agent
     registerHealthRoutes(this.app);
+    // OpenAI-compatible Chat Completions passthrough (WorkBuddy, Raycast, ...)
+    registerChatCompletionsRoute(this.app, () => this.copilotClient);
 
     // Per-agent: each plugin owns its routes (model list, request handling).
     for (const plugin of this.plugins) {
