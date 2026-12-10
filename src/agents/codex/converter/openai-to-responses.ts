@@ -34,7 +34,7 @@ export function convertOpenAIToResponses(
   let callCounter = 0;
 
   if (choice?.message) {
-    if (choice.message.content && choice.message.content.length > 0) {
+    if (choice.message.content && choice.message.content.trim().length > 0) {
       output.push({
         id: `msg_${copilotResponse.id || Date.now()}_${messageCounter++}`,
         type: "message",
