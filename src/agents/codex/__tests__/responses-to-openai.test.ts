@@ -820,4 +820,20 @@ describe("convertResponsesToOpenAI", () => {
       },
     ]);
   });
+
+  it("skips whitespace-only assistant messages in history so stalled Gemini turns do not poison follow-ups", () => {
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: [
+        { role: "user", content: "first question" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "\n" }] },
+        { role: "user", content: "why was there no output?" },
+      ],
+    };
+    const result = convertResponsesToOpenAI(req);
+    expect(result.messages).toEqual([
+      { role: "user", content: "first question" },
+      { role: "user", content: "why was there no output?" },
+    ]);
+  });
 });

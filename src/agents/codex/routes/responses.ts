@@ -93,6 +93,12 @@ function buildChatFallbackAttempts(
     baseRequest.reasoning_effort !== "low"
   ) {
     attempts.push({ ...baseRequest, reasoning_effort: "low" });
+  } else if (baseRequest.reasoning_effort !== undefined) {
+    // When "low" is unavailable or already used, retry once without
+    // reasoning_effort before falling back to tool_choice="required" so
+    // text-only answer turns get a clean non-forced retry.
+    const { reasoning_effort: _, ...withoutEffort } = baseRequest;
+    attempts.push(withoutEffort);
   }
 
   if (

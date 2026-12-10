@@ -312,9 +312,10 @@ function appendInputItems(
     if (item.type === "message" || item.type === undefined) {
       const role = item.role;
       const text = stringifyMessageContent(item.content);
-      // Skip empty assistant text items left behind by empty/aborted turns;
-      // Gemini ChatCompletions rejects or stalls on empty model turns.
-      if (role === "assistant" && text === "") {
+      // Skip empty or whitespace-only assistant text items (e.g. a lone "\n"
+      // left behind by an aborted/stalled Gemini turn); Gemini ChatCompletions
+      // rejects or stalls on blank assistant turns in history.
+      if (role === "assistant" && text.trim() === "") {
         continue;
       }
       // System / developer roles in Responses both map to the OpenAI
@@ -356,7 +357,7 @@ function isIgnorableBetweenToolCalls(item: ResponsesInputItem): boolean {
   if (item.type === "message" || item.type === undefined) {
     return (
       item.role === "assistant" &&
-      stringifyMessageContent(item.content) === ""
+      stringifyMessageContent(item.content).trim() === ""
     );
   }
   return true;

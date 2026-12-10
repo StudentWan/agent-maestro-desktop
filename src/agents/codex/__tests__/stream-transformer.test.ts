@@ -469,4 +469,88 @@ describe("createResponsesStreamTransformer", () => {
       arguments: '{"code":"1+1"}',
     });
   });
+
+  it("treats reasoning followed by whitespace-only content (e.g. Gemini lone newline) as an empty completion failure", async () => {
+    const sse = buildCopilotSSE([
+      { choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { reasoning_text: "**Analyzing**\n\nDone thinking." }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "\n" }, finish_reason: null }] },
+      {
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 180000, completion_tokens: 3265, total_tokens: 183265 },
+      },
+    ]);
+
+    const events = await runTransformer(sse, true);
+    const types = events.map((e) => e.type);
+    expect(types).toContain("response.reasoning_summary_text.delta");
+    expect(types).not.toContain("response.output_text.delta");
+    expect(types).not.toContain("response.completed");
+    expect(types).toContain("response.failed");
+    const failed = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.failed" }> =>
+        e.type === "response.failed",
+    );
+    expect(failed?.response.output).toMatchObject([
+      { type: "reasoning", summary: [{ type: "summary_text", text: "**Analyzing**\n\nDone thinking." }] },
+    ]);
+  });
+
+  it("preserves leading whitespace once non-whitespace text arrives in a later chunk", async () => {
+    const sse = buildCopilotSSE([
+      { choices: [{ index: 0, delta: { content: "\n" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "  " }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "hello" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "\n" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    ]);
+
+    const events = await runTransformer(sse);
+    expect(events.map((e) => e.type)).toContain("response.completed");
+    expect(events.map((e) => e.type)).not.toContain("response.failed");
+    const completed = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.completed" }> =>
+        e.type === "response.completed",
+    );
+    expect(completed?.response.output[0]).toMatchObject({
+      type: "message",
+      content: [{ type: "output_text", text: "\n  hello\n" }],
+    });
+  });
+
+  it("drops a stray whitespace-only content chunk emitted right before a tool call", async () => {
+    const sse = buildCopilotSSE([
+      { choices: [{ index: 0, delta: { reasoning_text: "checking" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "\n" }, finish_reason: null }] },
+      {
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_after_nl",
+                  type: "function",
+                  function: { name: "exec_command", arguments: '{"cmd":"pwd"}' },
+                },
+              ],
+            },
+            finish_reason: "tool_calls",
+          },
+        ],
+      },
+    ]);
+
+    const events = await runTransformer(sse, true);
+    expect(events.map((e) => e.type)).not.toContain("response.output_text.delta");
+    const completed = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.completed" }> =>
+        e.type === "response.completed",
+    );
+    expect(completed?.response.output).toMatchObject([
+      { type: "reasoning", summary: [{ type: "summary_text", text: "checking" }] },
+      { type: "function_call", call_id: "call_after_nl", name: "exec_command" },
+    ]);
+  });
 });

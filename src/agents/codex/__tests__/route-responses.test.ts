@@ -1424,4 +1424,291 @@ describe("codex responses route", () => {
     });
     resetCodexModelRoutingCache();
   });
+
+  it("retries seamlessly when Gemini streams reasoning followed by a lone newline and recovers with a real text answer", async () => {
+    const { fetchAvailableCodexModels, resetCodexModelRoutingCache } = await import("../models");
+    resetCodexModelRoutingCache();
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: () =>
+          Promise.resolve(
+            JSON.stringify({
+              data: [
+                {
+                  id: "gemini-4-neon",
+                  name: "Gemini 4 Neon",
+                  supported_endpoints: ["/chat/completions"],
+                  capabilities: { type: "chat", supports: { reasoning_effort: ["low", "medium", "high"] } },
+                },
+              ],
+            }),
+          ),
+      }),
+    );
+    await fetchAvailableCodexModels({
+      getTokenBundle: vi.fn().mockResolvedValue({
+        token: "jwt",
+        expiresAt: Math.floor(Date.now() / 1000) + 1800,
+        baseUrl: "https://api.individual.githubcopilot.com",
+      }),
+    } as never);
+    vi.stubGlobal("fetch", origFetch);
+
+    try {
+      const whitespaceOnlyStream = new Response(
+        new TextEncoder().encode(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_text: "**Reviewing**\n\nReady to answer." }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "\n" }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 180000, completion_tokens: 3200, total_tokens: 183200 } })}\n\n` +
+            "data: [DONE]\n\n",
+        ),
+      );
+      const recoveredAnswerStream = new Response(
+        new TextEncoder().encode(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "Here is the complete answer." }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 180000, completion_tokens: 120, total_tokens: 180120 } })}\n\n` +
+            "data: [DONE]\n\n",
+        ),
+      );
+
+      const chatCompletionStream = vi
+        .fn()
+        .mockResolvedValueOnce(whitespaceOnlyStream)
+        .mockResolvedValueOnce(recoveredAnswerStream);
+
+      const app = new Hono();
+      registerResponsesRoute(app, () => ({
+        responses: makeClient({}),
+        chat: { chatCompletion: vi.fn(), chatCompletionStream },
+        showGeminiReasoning: true,
+      }));
+
+      const res = await app.request("/codex/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          input: "explain why FastAPI does this",
+          stream: true,
+          reasoning: { effort: "xhigh" },
+          tools: [{ type: "function", name: "exec_command" }],
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const events = (await res.text())
+        .split("\n")
+        .filter((line) => line.startsWith("data: "))
+        .map((line) => JSON.parse(line.slice(6)));
+
+      expect(chatCompletionStream).toHaveBeenCalledTimes(2);
+      // Attempt 1 uses mapped effort ("high"); Attempt 2 downgrades to "low"
+      // without forcing tool_choice="required" so final text answers succeed.
+      expect(chatCompletionStream.mock.calls[0][0].reasoning_effort).toBe("high");
+      expect(chatCompletionStream.mock.calls[1][0].reasoning_effort).toBe("low");
+      expect(chatCompletionStream.mock.calls[1][0].tool_choice).toBeUndefined();
+
+      expect(events.filter((e) => e.type === "response.created")).toHaveLength(1);
+      expect(events.filter((e) => e.type === "response.failed")).toHaveLength(0);
+      expect(events.filter((e) => e.type === "response.completed")).toHaveLength(1);
+      expect(events.map((e) => e.sequence_number)).toEqual(events.map((_, idx) => idx));
+
+      const completed = events.find((e) => e.type === "response.completed");
+      expect(completed.response.output).toMatchObject([
+        { type: "reasoning", summary: [{ type: "summary_text", text: "**Reviewing**\n\nReady to answer." }] },
+        { type: "message", content: [{ type: "output_text", text: "Here is the complete answer." }] },
+      ]);
+    } finally {
+      resetCodexModelRoutingCache();
+    }
+  });
+
+  it("retries non-streaming ChatCompletions when Gemini returns whitespace-only content", async () => {
+    const { fetchAvailableCodexModels, resetCodexModelRoutingCache } = await import("../models");
+    resetCodexModelRoutingCache();
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: () =>
+          Promise.resolve(
+            JSON.stringify({
+              data: [
+                {
+                  id: "gemini-4-neon",
+                  name: "Gemini 4 Neon",
+                  supported_endpoints: ["/chat/completions"],
+                  capabilities: { type: "chat", supports: { reasoning_effort: ["low", "high"] } },
+                },
+              ],
+            }),
+          ),
+      }),
+    );
+    await fetchAvailableCodexModels({
+      getTokenBundle: vi.fn().mockResolvedValue({
+        token: "jwt",
+        expiresAt: Math.floor(Date.now() / 1000) + 1800,
+        baseUrl: "https://api.individual.githubcopilot.com",
+      }),
+    } as never);
+    vi.stubGlobal("fetch", origFetch);
+
+    try {
+      const chatCompletion = vi
+        .fn()
+        .mockResolvedValueOnce({
+          id: "chatcmpl-ws",
+          object: "chat.completion",
+          created: 1700000000,
+          model: "gemini-4-neon",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "\n" },
+              finish_reason: "stop",
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          id: "chatcmpl-ok",
+          object: "chat.completion",
+          created: 1700000001,
+          model: "gemini-4-neon",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "Recovered answer" },
+              finish_reason: "stop",
+            },
+          ],
+        });
+
+      const app = new Hono();
+      registerResponsesRoute(app, () => ({
+        responses: makeClient({}),
+        chat: { chatCompletion, chatCompletionStream: vi.fn() },
+      }));
+
+      const res = await app.request("/codex/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          input: "answer me",
+          stream: false,
+          reasoning: { effort: "high" },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(chatCompletion).toHaveBeenCalledTimes(2);
+      const body = await res.json();
+      expect(body.output).toMatchObject([
+        { type: "message", content: [{ type: "output_text", text: "Recovered answer" }] },
+      ]);
+    } finally {
+      resetCodexModelRoutingCache();
+    }
+  });
+
+  it("retries without reasoning_effort when low effort is already set and the model returns whitespace-only content", async () => {
+    const { fetchAvailableCodexModels, resetCodexModelRoutingCache } = await import("../models");
+    resetCodexModelRoutingCache();
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: () =>
+          Promise.resolve(
+            JSON.stringify({
+              data: [
+                {
+                  id: "gemini-4-neon",
+                  name: "Gemini 4 Neon",
+                  supported_endpoints: ["/chat/completions"],
+                  capabilities: { type: "chat", supports: { reasoning_effort: ["low", "high"] } },
+                },
+              ],
+            }),
+          ),
+      }),
+    );
+    await fetchAvailableCodexModels({
+      getTokenBundle: vi.fn().mockResolvedValue({
+        token: "jwt",
+        expiresAt: Math.floor(Date.now() / 1000) + 1800,
+        baseUrl: "https://api.individual.githubcopilot.com",
+      }),
+    } as never);
+    vi.stubGlobal("fetch", origFetch);
+
+    try {
+      const whitespaceOnlyStream = new Response(
+        new TextEncoder().encode(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_text: "thought" }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "\n" }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+            "data: [DONE]\n\n",
+        ),
+      );
+      const recoveredStream = new Response(
+        new TextEncoder().encode(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "Final explanation." }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+            "data: [DONE]\n\n",
+        ),
+      );
+
+      const chatCompletionStream = vi
+        .fn()
+        .mockResolvedValueOnce(whitespaceOnlyStream)
+        .mockResolvedValueOnce(recoveredStream);
+
+      const app = new Hono();
+      registerResponsesRoute(app, () => ({
+        responses: makeClient({}),
+        chat: { chatCompletion: vi.fn(), chatCompletionStream },
+        showGeminiReasoning: true,
+      }));
+
+      const res = await app.request("/codex/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          input: "answer me",
+          stream: true,
+          reasoning: { effort: "low" },
+          tools: [{ type: "function", name: "exec_command" }],
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const events = (await res.text())
+        .split("\n")
+        .filter((line) => line.startsWith("data: "))
+        .map((line) => JSON.parse(line.slice(6)));
+
+      expect(chatCompletionStream).toHaveBeenCalledTimes(2);
+      expect(chatCompletionStream.mock.calls[0][0].reasoning_effort).toBe("low");
+      expect(chatCompletionStream.mock.calls[1][0]).not.toHaveProperty("reasoning_effort");
+      expect(chatCompletionStream.mock.calls[1][0].tool_choice).toBeUndefined();
+      const completed = events.find((e) => e.type === "response.completed");
+      expect(completed.response.output).toMatchObject([
+        { type: "reasoning", summary: [{ type: "summary_text", text: "thought" }] },
+        { type: "message", content: [{ type: "output_text", text: "Final explanation." }] },
+      ]);
+    } finally {
+      resetCodexModelRoutingCache();
+    }
+  });
 });

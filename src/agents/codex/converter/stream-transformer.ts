@@ -195,6 +195,12 @@ export function createResponsesStreamTransformer(
   let finishReason: string | null = null;
   let usage: ResponsesResponse["usage"] = streamState.usage;
   let completed = false;
+  // Buffer leading whitespace-only text deltas until a non-whitespace character
+  // arrives. Gemini ChatCompletions frequently emits a lone "\n" content chunk
+  // after a reasoning block and immediately finishes with finish_reason="stop",
+  // which would otherwise look like a valid assistant message and end Codex's
+  // turn with a blank response instead of triggering empty-completion recovery.
+  let pendingWhitespaceText = "";
 
   function nextSeq(): number {
     return streamState.sequence++;
@@ -434,6 +440,7 @@ export function createResponsesStreamTransformer(
 
   function handleReasoningDelta(text: string): string {
     if (!text) return "";
+    pendingWhitespaceText = "";
     let out = "";
     if (open?.kind !== "reasoning") {
       if (open) out += closeBlock();
@@ -455,28 +462,51 @@ export function createResponsesStreamTransformer(
 
   function handleTextDelta(text: string): string {
     if (!text) return "";
-    let out = "";
+    let effectiveText = text;
     if (open?.kind !== "text") {
+      // Hold leading whitespace until we see real text so a whitespace-only
+      // stream (e.g. Gemini emitting "\n" then stopping) never opens a message
+      // block or suppresses empty-completion retry/failure handling.
+      if (pendingWhitespaceText.length > 0 || text.trim() === "") {
+        pendingWhitespaceText += text;
+        if (pendingWhitespaceText.trim() === "") {
+          return "";
+        }
+        effectiveText = pendingWhitespaceText;
+        pendingWhitespaceText = "";
+      }
+      let out = "";
       if (open) out += closeBlock();
       const { intro, block } = openTextBlock();
       out += intro;
       open = block;
+      messageStarted = true;
+      open.accumulated += effectiveText;
+      out += formatSSE({
+        type: "response.output_text.delta",
+        sequence_number: nextSeq(),
+        output_index: open.outputIndex,
+        content_index: open.contentIndex,
+        delta: effectiveText,
+      });
+      return out;
     }
-    open.accumulated += text;
-    out += formatSSE({
+    messageStarted = true;
+    open.accumulated += effectiveText;
+    return formatSSE({
       type: "response.output_text.delta",
       sequence_number: nextSeq(),
       output_index: open.outputIndex,
       content_index: open.contentIndex,
-      delta: text,
+      delta: effectiveText,
     });
-    return out;
   }
 
   function handleToolCallDelta(
     index: number,
     delta: { id?: string; function?: { name?: string; arguments?: string } },
   ): string {
+    pendingWhitespaceText = "";
     let out = "";
     let block = toolBlocksByIndex.get(index) ?? null;
 
@@ -684,7 +714,6 @@ export function createResponsesStreamTransformer(
 
           const textDelta = choice.delta?.content ?? choice.delta?.refusal;
           if (typeof textDelta === "string" && textDelta !== "") {
-            messageStarted = true;
             out += handleTextDelta(textDelta);
           }
 
