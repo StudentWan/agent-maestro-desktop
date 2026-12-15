@@ -122,6 +122,7 @@ export interface StoreSchema {
   proxyPort: number;
   autoStart: boolean;
   showCodexGeminiReasoning: boolean;
+  codexRequiresOpenaiAuth: boolean;
   minimizeToTray: boolean;
   /**
    * Per-agent selected model id. Keys are agent ids (e.g. "claude",

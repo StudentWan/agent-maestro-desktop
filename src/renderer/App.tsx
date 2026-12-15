@@ -26,6 +26,7 @@ export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [logs, setLogs] = useState<RequestLogEntry[]>([]);
   const [agents, setAgents] = useState<AgentDescriptor[]>([]);
+  const [configRevision, setConfigRevision] = useState(0);
 
   // Load initial state
   useEffect(() => {
@@ -79,6 +80,10 @@ export default function App() {
     await api.stopProxy();
   }, []);
 
+  const handleCodexConfigChanged = useCallback(() => {
+    setConfigRevision((prev) => prev + 1);
+  }, []);
+
   return (
     <div className="min-h-screen bg-gray-900 text-gray-100 flex flex-col">
       {/* Header */}
@@ -114,13 +119,13 @@ export default function App() {
                 agent={agent}
                 authenticated={authStatus.authenticated}
                 proxyRunning={proxyStatus.running}
-                configReloadKey={config?.proxyPort ?? null}
+                configReloadKey={`${config?.proxyPort ?? ""}:${configRevision}`}
               />
             ))}
           </div>
         )}
 
-        <SettingsPanel />
+        <SettingsPanel onCodexConfigChanged={handleCodexConfigChanged} />
 
         <CodespacePanel authenticated={authStatus.authenticated} />
 

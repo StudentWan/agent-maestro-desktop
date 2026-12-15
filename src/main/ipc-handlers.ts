@@ -21,6 +21,8 @@ import {
   setAutoStart,
   getShowCodexGeminiReasoning,
   setShowCodexGeminiReasoning,
+  getCodexRequiresOpenaiAuth,
+  setCodexRequiresOpenaiAuth,
   getSelectedModel,
   setSelectedModel,
   getAllSelectedModels,
@@ -813,6 +815,30 @@ export function registerIpcHandlers(): void {
         throw new TypeError("Gemini reasoning visibility must be a boolean");
       }
       setShowCodexGeminiReasoning(enabled);
+    },
+  );
+
+  ipcMain.handle(
+    "settings:get-codex-requires-openai-auth" satisfies IpcChannels,
+    () => getCodexRequiresOpenaiAuth(),
+  );
+  ipcMain.handle(
+    "settings:set-codex-requires-openai-auth" satisfies IpcChannels,
+    async (_event, enabled: unknown) => {
+      if (typeof enabled !== "boolean") {
+        throw new TypeError("Codex ChatGPT login preference must be a boolean");
+      }
+      const previous = getCodexRequiresOpenaiAuth();
+      setCodexRequiresOpenaiAuth(enabled);
+      if (tokenManager !== null) {
+        const port = proxyServer?.getPort() ?? getProxyPort();
+        try {
+          await codexPlugin.localConfig.apply(port);
+        } catch (error) {
+          setCodexRequiresOpenaiAuth(previous);
+          throw error;
+        }
+      }
     },
   );
 
