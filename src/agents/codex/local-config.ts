@@ -140,23 +140,33 @@ function parseExisting(raw: string): CodexConfig {
  * `[model_providers.*]` entries (e.g. `openai`, user-defined) are
  * preserved.
  */
+export interface CodexProviderOptions {
+  requiresOpenaiAuth?: boolean;
+}
+
 function mergeProvider(
   existing: CodexConfig,
   port: number,
   modelId: string | null,
   contextWindow?: number,
+  options?: CodexProviderOptions,
 ): CodexConfig {
+  const managedProvider: Record<string, unknown> = {
+    name: PROVIDER_DISPLAY,
+    base_url: `http://127.0.0.1:${port}/codex/v1`,
+    wire_api: "responses",
+    request_timeout: 600,
+  };
+  if (options?.requiresOpenaiAuth) {
+    managedProvider.requires_openai_auth = true;
+  }
+
   const merged: CodexConfig = {
     ...existing,
     model_provider: PROVIDER_NAME,
     model_providers: {
       ...(existing.model_providers ?? {}),
-      [PROVIDER_NAME]: {
-        name: PROVIDER_DISPLAY,
-        base_url: `http://127.0.0.1:${port}/codex/v1`,
-        wire_api: "responses",
-        request_timeout: 600,
-      },
+      [PROVIDER_NAME]: managedProvider,
     },
   };
   if (modelId) {
@@ -197,13 +207,20 @@ function stripProvider(existing: CodexConfig): CodexConfig | null {
  * user (or a previous `writeModel` call) had set — we don't blow it away
  * just because the port changed.
  */
-export async function applyCodexConfig(port: number): Promise<void> {
-  const raw = await readFileOrEmpty(CONFIG_PATH);
+export async function applyCodexConfig(
+  port: number,
+  options?: CodexProviderOptions & { configPath?: string },
+): Promise<void> {
+  const configPath = options?.configPath ?? CONFIG_PATH;
+  const raw = await readFileOrEmpty(configPath);
   const existing = parseExisting(raw);
-  const merged = mergeProvider(existing, port, null);
-  await writeFileAtomic(CONFIG_PATH, stringifyCodexConfig(merged));
+  const merged = mergeProvider(existing, port, null, undefined, {
+    requiresOpenaiAuth: options?.requiresOpenaiAuth,
+  });
+  await writeFileAtomic(configPath, stringifyCodexConfig(merged));
   console.log(
-    `[CodexConfig] Applied — base_url=http://127.0.0.1:${port}/codex/v1`,
+    `[CodexConfig] Applied — base_url=http://127.0.0.1:${port}/codex/v1` +
+      (options?.requiresOpenaiAuth ? ", requires_openai_auth=true" : ""),
   );
 }
 
@@ -449,9 +466,11 @@ export async function syncCodexModelCatalog(
 export function getCodexConfigSnippet(
   port: number,
   modelId: string | null,
-  options?: AgentWriteModelOptions,
+  options?: AgentWriteModelOptions & CodexProviderOptions,
 ): AgentLocalConfigSnippet {
-  const snippet = mergeProvider({}, port, modelId, options?.contextWindow);
+  const snippet = mergeProvider({}, port, modelId, options?.contextWindow, {
+    requiresOpenaiAuth: options?.requiresOpenaiAuth,
+  });
   return {
     envVars: {},
     file: {

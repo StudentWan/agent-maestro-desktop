@@ -3,7 +3,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse } from "smol-toml";
-import { __testing, syncCodexModelCatalog } from "../local-config";
+import {
+  __testing,
+  applyCodexConfig,
+  getCodexConfigSnippet,
+  syncCodexModelCatalog,
+} from "../local-config";
 
 const { parseExisting, mergeProvider, stripProvider, PROVIDER_NAME } =
   __testing;
@@ -225,6 +230,91 @@ model_provider = "aoai-1"
     ).toBeUndefined();
     expect(
       mergeProvider({}, 23337, "gpt-5.5", Number.NaN).model_context_window,
+    ).toBeUndefined();
+  });
+
+  it("writes requires_openai_auth = true when enabled and omits it when disabled", () => {
+    const enabled = mergeProvider({}, 23337, "gpt-5.5", undefined, {
+      requiresOpenaiAuth: true,
+    });
+    expect(enabled.model_providers?.[PROVIDER_NAME]).toEqual({
+      name: "Agent Maestro Desktop",
+      base_url: "http://127.0.0.1:23337/codex/v1",
+      wire_api: "responses",
+      request_timeout: 600,
+      requires_openai_auth: true,
+    });
+
+    const disabled = mergeProvider(enabled, 23337, "gpt-5.5", undefined, {
+      requiresOpenaiAuth: false,
+    });
+    expect(disabled.model_providers?.[PROVIDER_NAME]).toEqual({
+      name: "Agent Maestro Desktop",
+      base_url: "http://127.0.0.1:23337/codex/v1",
+      wire_api: "responses",
+      request_timeout: 600,
+    });
+    expect(
+      disabled.model_providers?.[PROVIDER_NAME]?.requires_openai_auth,
+    ).toBeUndefined();
+  });
+
+  it("applies and toggles requires_openai_auth on disk while preserving user config", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "codex-auth-opt-test-"));
+    try {
+      const configPath = path.join(tmpDir, "config.toml");
+      writeFileSync(
+        configPath,
+        `model = "gemini-4-neon"\n\n[mcp_servers.workiq]\ncommand = "npx"\n`,
+      );
+
+      await applyCodexConfig(23337, { configPath, requiresOpenaiAuth: true });
+      const enabledToml = parse(readFileSync(configPath, "utf-8")) as {
+        model?: string;
+        model_providers?: Record<string, Record<string, unknown>>;
+        mcp_servers?: Record<string, Record<string, unknown>>;
+      };
+      expect(enabledToml.model).toBe("gemini-4-neon");
+      expect(enabledToml.mcp_servers?.workiq).toEqual({ command: "npx" });
+      expect(
+        enabledToml.model_providers?.[PROVIDER_NAME]?.requires_openai_auth,
+      ).toBe(true);
+
+      await applyCodexConfig(23337, { configPath, requiresOpenaiAuth: false });
+      const disabledToml = parse(readFileSync(configPath, "utf-8")) as {
+        model?: string;
+        model_providers?: Record<string, Record<string, unknown>>;
+        mcp_servers?: Record<string, Record<string, unknown>>;
+      };
+      expect(disabledToml.model).toBe("gemini-4-neon");
+      expect(disabledToml.mcp_servers?.workiq).toEqual({ command: "npx" });
+      expect(
+        disabledToml.model_providers?.[PROVIDER_NAME]?.requires_openai_auth,
+      ).toBeUndefined();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reflects requires_openai_auth in the generated config snippet", () => {
+    const enabledSnippet = getCodexConfigSnippet(23337, "gemini-4-neon", {
+      requiresOpenaiAuth: true,
+    });
+    const enabledParsed = parse(enabledSnippet.file!.content) as {
+      model_providers?: Record<string, Record<string, unknown>>;
+    };
+    expect(
+      enabledParsed.model_providers?.[PROVIDER_NAME]?.requires_openai_auth,
+    ).toBe(true);
+
+    const disabledSnippet = getCodexConfigSnippet(23337, "gemini-4-neon", {
+      requiresOpenaiAuth: false,
+    });
+    const disabledParsed = parse(disabledSnippet.file!.content) as {
+      model_providers?: Record<string, Record<string, unknown>>;
+    };
+    expect(
+      disabledParsed.model_providers?.[PROVIDER_NAME]?.requires_openai_auth,
     ).toBeUndefined();
   });
 

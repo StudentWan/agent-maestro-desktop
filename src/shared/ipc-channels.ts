@@ -26,6 +26,8 @@ export type IpcChannels =
   | "settings:set-auto-start"
   | "settings:get-show-codex-gemini-reasoning"
   | "settings:set-show-codex-gemini-reasoning"
+  | "settings:get-codex-requires-openai-auth"
+  | "settings:set-codex-requires-openai-auth"
   // ---- Codespace ----
   | "codespace:check-gh-cli"
   | "codespace:list"

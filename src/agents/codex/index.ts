@@ -11,7 +11,10 @@
 import type { Hono } from "hono";
 import type { CopilotClient } from "../../copilot/client";
 import type { TokenManager } from "../../copilot/token-manager";
-import { getShowCodexGeminiReasoning } from "../../store/app-store";
+import {
+  getCodexRequiresOpenaiAuth,
+  getShowCodexGeminiReasoning,
+} from "../../store/app-store";
 import type { AgentModelInfo, AgentPlugin } from "../types";
 import {
   applyCodexConfig,
@@ -75,10 +78,17 @@ export const codexPlugin: AgentPlugin = {
   },
 
   localConfig: {
-    apply: applyCodexConfig,
+    apply: (port) =>
+      applyCodexConfig(port, {
+        requiresOpenaiAuth: getCodexRequiresOpenaiAuth(),
+      }),
     remove: removeCodexConfig,
     writeModel: writeModelToCodexConfig,
-    getSnippet: getCodexConfigSnippet,
+    getSnippet: (port, modelId, options) =>
+      getCodexConfigSnippet(port, modelId, {
+        ...options,
+        requiresOpenaiAuth: getCodexRequiresOpenaiAuth(),
+      }),
   },
 
   remoteConfig: {
