@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   fetchAvailableCodexModels,
+  isLegacyCodexModel,
   isSupportedCodexModel,
   prefersResponsesEndpoint,
   resetCodexModelRoutingCache,
@@ -72,12 +73,26 @@ describe("fetchAvailableCodexModels", () => {
             id: "gpt-4o",
             name: "GPT-4o",
             version: "gpt-4o-2024-11-20",
-            capabilities: { limits: { max_prompt_tokens: 64000 } },
+            supported_endpoints: ["/chat/completions"],
+            capabilities: { type: "chat", limits: { max_prompt_tokens: 64000 } },
           },
           {
             id: "gpt-4",
             name: "GPT-4",
             version: "gpt-4",
+          },
+          {
+            id: "gpt-4o-2024-08-06",
+            name: "GPT-4o Snapshot",
+            version: "gpt-4o-2024-08-06",
+          },
+          {
+            id: "gpt-5-hidden-alias",
+            name: "Hidden Alias",
+            version: "gpt-5-hidden-alias",
+            model_picker_enabled: false,
+            supported_endpoints: ["/responses"],
+            capabilities: { type: "chat" },
           },
           {
             id: "claude-sonnet-4-6",
@@ -100,18 +115,53 @@ describe("fetchAvailableCodexModels", () => {
 
     const byId = Object.fromEntries(models.map((m) => [m.id, m]));
     expect(byId["gpt-5.5"]?.contextWindow).toBe(922000);
-    expect(byId["gpt-4o"]?.contextWindow).toBe(64000);
-    expect(byId["gpt-4"]?.contextWindow).toBeUndefined();
+    // Legacy models, dated snapshots, and picker-hidden aliases are excluded by default
+    expect(byId["gpt-4o"]).toBeUndefined();
+    expect(byId["gpt-4"]).toBeUndefined();
+    expect(byId["gpt-4o-2024-08-06"]).toBeUndefined();
+    expect(byId["gpt-5-hidden-alias"]).toBeUndefined();
     expect(byId["gemini-4-hydrogen"]?.contextWindow).toBe(1000000);
     expect(byId["grok-4.7"]).toBeUndefined();
     expect(byId["mai-code-2"]?.contextWindow).toBe(200000);
     expect(byId["claude-sonnet-4-6"]?.contextWindow).toBe(200000);
     expect(byId["text-embedding-3-small"]).toBeUndefined();
 
-    // Cached supported_endpoints drives endpoint selection
+    // Cached supported_endpoints drives endpoint selection for active models
     expect(prefersResponsesEndpoint("gpt-5.5")).toBe(true);
     expect(prefersResponsesEndpoint("gemini-4-hydrogen")).toBe(false);
     expect(prefersResponsesEndpoint("mai-code-2")).toBe(false);
+  });
+
+  it("restores legacy, dated-snapshot, and picker-hidden models when includeLegacy is true", async () => {
+    mockFetch.mockResolvedValueOnce(
+      createFetchResponse({
+        data: [
+          {
+            id: "gpt-5.5",
+            name: "GPT-5.5",
+            version: "gpt-5.5",
+            capabilities: { type: "chat", limits: { max_prompt_tokens: 922000 } },
+          },
+          {
+            id: "gpt-4o",
+            name: "GPT-4o",
+            version: "gpt-4o",
+            capabilities: { type: "chat", limits: { max_prompt_tokens: 64000 } },
+          },
+          {
+            id: "gpt-3.5-turbo-0613",
+            name: "GPT-3.5 Turbo",
+            version: "gpt-3.5-turbo-0613",
+            model_picker_enabled: false,
+            capabilities: { type: "chat" },
+          },
+        ],
+      }),
+    );
+
+    const models = await fetchAvailableCodexModels(tokenManager, { includeLegacy: true });
+    expect(models.map((m) => m.id)).toEqual(["gpt-5.5", "gpt-4o", "gpt-3.5-turbo-0613"]);
+    expect(models[1].contextWindow).toBe(64000);
   });
 
   it("caches supported reasoning efforts and resolves closest effort", async () => {
@@ -139,20 +189,44 @@ describe("fetchAvailableCodexModels", () => {
   });
 });
 
-describe("isSupportedCodexModel", () => {
+describe("isSupportedCodexModel & isLegacyCodexModel", () => {
   it.each([
     ["gpt-5.5", true],
-    ["gpt-4o", true],
-    ["gpt-4.1", true],
+    ["gpt-4o", false],
+    ["gpt-4.1", false],
+    ["gpt-4", false],
+    ["gpt-3.5-turbo", false],
+    ["gpt-4o-2024-08-06", false],
+    ["gpt-4-0613", false],
+    ["gpt-4-0125-preview", false],
+    ["gpt-4-o-preview", false],
     ["o3-mini", true],
     ["gpt-5-codex", true],
     ["claude-sonnet-4-6", true],
     ["gemini-4-hydrogen", true],
     ["grok-4.7", false],
+    ["openai/gpt-6.3-astra", false],
     ["mai-code-2", true],
     ["mistral-large", true],
     ["text-embedding-3-large", false],
-  ])("%s → %s", (id, expected) => {
+  ])("%s → %s (default)", (id, expected) => {
     expect(isSupportedCodexModel(id)).toBe(expected);
+  });
+
+  it("identifies legacy models and respects includeLegacy opt-in", () => {
+    expect(isLegacyCodexModel("gpt-3.5-turbo")).toBe(true);
+    expect(isLegacyCodexModel("gpt-4o-mini-2024-07-18")).toBe(true);
+    expect(isLegacyCodexModel("gpt-4.1-2025-04-14")).toBe(true);
+    expect(isLegacyCodexModel("gpt-5.3-codex")).toBe(false);
+    expect(
+      isLegacyCodexModel({
+        id: "gpt-6-hidden",
+        name: "Hidden",
+        version: "1",
+        model_picker_enabled: false,
+      }),
+    ).toBe(true);
+    expect(isSupportedCodexModel("gpt-4o", { includeLegacy: true })).toBe(true);
+    expect(isSupportedCodexModel("gpt-4.1", { includeLegacy: true })).toBe(true);
   });
 });

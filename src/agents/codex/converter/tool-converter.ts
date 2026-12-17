@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { CopilotTool } from "../../../copilot/types";
+import { normalizeGeminiToolSchema } from "./gemini-tool-schema";
 import type {
   ResponsesFunctionTool,
   ResponsesTool,
@@ -289,6 +290,7 @@ export function flattenResponsesTools(tools?: unknown[]): {
  */
 export function convertResponsesToolsToOpenAIWithMapping(
   tools?: ResponsesTool[],
+  model?: string,
 ): { tools: CopilotTool[] | undefined; mapping: ToolNameMapping } {
   const { tools: flattened, mapping } = flattenResponsesTools(tools);
   if (!flattened || flattened.length === 0) {
@@ -297,14 +299,16 @@ export function convertResponsesToolsToOpenAIWithMapping(
 
   // `flattenResponsesTools` has already de-duplicated all function names.
   const out: CopilotTool[] = [];
+  const isGemini = model !== undefined && /^(google\/)?gemini-/i.test(model);
   for (const tool of flattened) {
     if (!isFunctionTool(tool)) continue;
+    const parameters = tool.parameters ?? { type: "object", properties: {} };
     out.push({
       type: "function",
       function: {
         name: tool.name,
         description: tool.description ?? "",
-        parameters: tool.parameters ?? { type: "object", properties: {} },
+        parameters: isGemini ? normalizeGeminiToolSchema(parameters) : parameters,
       },
     });
   }

@@ -8,6 +8,263 @@ import { restoreResponsesToolCallName } from "../converter/tool-converter";
 import type { ResponsesRequest } from "../converter/types";
 
 describe("convertResponsesToOpenAI", () => {
+  it("normalizes Gemini's nested WorkIQ-style object union without removing tools or changing other models", () => {
+    const items = {
+      type: ["object", "null"],
+      properties: {},
+      required: ["name"],
+      anyOf: [
+        {
+          type: "object",
+          properties: {
+            name: { type: "string", enum: ["People"] },
+            include_related_content: { type: ["boolean", "null"] },
+          },
+        },
+        {
+          type: "object",
+          properties: {
+            name: { type: "string", enum: ["Meetings"] },
+            items_by_id: { type: "array", items: { type: "string" } },
+          },
+          required: ["items_by_id"],
+        },
+      ],
+    };
+    const parameters = {
+      type: "object",
+      properties: { capabilities: { type: "array", items } },
+    };
+    const request: ResponsesRequest = {
+      model: "gemini-4-neon",
+      input: "test",
+      tools: [{
+        type: "namespace",
+        name: "mcp__workiq",
+        tools: [{ type: "function", name: "retrieve", parameters }],
+      }],
+      tool_choice: { type: "function", namespace: "mcp__workiq", name: "retrieve" },
+    };
+
+    const { request: converted, toolNameMapping } = convertResponsesToOpenAIWithMapping(request);
+    expect(converted.tools).toHaveLength(1);
+    expect(converted.tools?.[0].function).toMatchObject({ name: "mcp__workiq__retrieve" });
+    expect(converted.tools?.[0].function.parameters).toEqual({
+      type: "object",
+      properties: { capabilities: { type: "array", items: { anyOf: [
+        { ...items.anyOf[0], required: ["name"] },
+        { ...items.anyOf[1], required: ["items_by_id", "name"] },
+      ] } } },
+    });
+    expect(converted.tool_choice).toEqual({ type: "function", function: { name: "mcp__workiq__retrieve" } });
+    expect(restoreResponsesToolCallName("mcp__workiq__retrieve", toolNameMapping)).toEqual({
+      namespace: "mcp__workiq",
+      name: "retrieve",
+    });
+    expect(items.required).toEqual(["name"]);
+    expect(items.anyOf[0].required).toBeUndefined();
+    const nonGemini = convertResponsesToOpenAI({ ...request, model: "grok-4.7" });
+    expect(nonGemini.tools?.[0].function.parameters).toEqual(parameters);
+  });
+
+  it("normalizes WorkIQ retrieve-style unions that omit parent properties and omit type on anyOf branches", () => {
+    const items = {
+      type: ["object", "null"],
+      required: ["name"],
+      anyOf: [
+        {
+          properties: {
+            name: { const: "People" },
+            include_related_content: { type: ["boolean", "null"] },
+          },
+        },
+        {
+          properties: {
+            name: { const: "Meetings" },
+            items_by_id: { type: ["array", "null"], items: { type: ["object", "null"] } },
+          },
+        },
+      ],
+    };
+    const parameters = {
+      type: "object",
+      properties: { capabilities: { type: ["array", "null"], items } },
+      required: ["query"],
+    };
+    const result = convertResponsesToOpenAI({
+      model: "gemini-4-neon",
+      input: "test",
+      tools: [{
+        type: "namespace",
+        name: "mcp__workiq",
+        tools: [{ type: "function", name: "retrieve", parameters }],
+      }],
+    });
+
+    expect(result.tools?.[0].function.parameters).toEqual({
+      type: "object",
+      properties: {
+        capabilities: {
+          type: ["array", "null"],
+          items: {
+            anyOf: [
+              { ...items.anyOf[0], type: "object", required: ["name"] },
+              { ...items.anyOf[1], type: "object", required: ["name"] },
+              { type: "null" },
+            ],
+          },
+        },
+      },
+      required: ["query"],
+    });
+  });
+
+  it("flattens root-level anyOf/oneOf object unions for Gemini (e.g. Codex Desktop create_attachment and transfer_voice_call)", () => {
+    const createAttachmentParams = {
+      type: "object",
+      anyOf: [
+        {
+          type: "object",
+          properties: {
+            attachment_type: { type: "string", const: "worktree" },
+            path: { type: "string", minLength: 1 },
+          },
+          required: ["attachment_type", "path"],
+          additionalProperties: false,
+        },
+        {
+          type: "object",
+          properties: {
+            attachment_type: { type: "string", const: "pull_request" },
+            url: { type: "string", minLength: 1 },
+          },
+          required: ["attachment_type", "url"],
+          additionalProperties: false,
+        },
+      ],
+    };
+    const transferVoiceParams = {
+      anyOf: [
+        {
+          type: "object",
+          properties: {
+            threadId: { type: "string", minLength: 1 },
+            context: { type: "string" },
+          },
+          required: ["threadId"],
+        },
+        {
+          type: "object",
+          properties: {
+            return: { type: "boolean", const: true },
+            context: { type: "string" },
+          },
+          required: ["return"],
+        },
+      ],
+    };
+
+    const gemini = convertResponsesToOpenAI({
+      model: "gemini-4-neon",
+      input: "test",
+      tools: [
+        { type: "function", name: "create_attachment", parameters: createAttachmentParams },
+        { type: "function", name: "transfer_voice_call", parameters: transferVoiceParams },
+      ],
+    });
+
+    expect(gemini.tools?.[0].function.parameters).toEqual({
+      type: "object",
+      properties: {
+        attachment_type: { type: "string", enum: ["worktree", "pull_request"] },
+        path: { type: "string", minLength: 1 },
+        url: { type: "string", minLength: 1 },
+      },
+      required: ["attachment_type"],
+    });
+    expect(gemini.tools?.[1].function.parameters).toEqual({
+      type: "object",
+      properties: {
+        threadId: { type: "string", minLength: 1 },
+        context: { type: "string" },
+        return: { type: "boolean", const: true },
+      },
+    });
+
+    const nonGemini = convertResponsesToOpenAI({
+      model: "grok-4.7",
+      input: "test",
+      tools: [
+        { type: "function", name: "create_attachment", parameters: createAttachmentParams },
+      ],
+    });
+    expect(nonGemini.tools?.[0].function.parameters).toEqual(createAttachmentParams);
+  });
+
+  it("keeps Gemini unions unchanged when a branch admits null or parent properties constrain the union", () => {
+    const objectBranch = { type: "object", properties: { name: { type: "string" } } };
+    const parameters = {
+      type: "object",
+      properties: {
+        nullable: {
+          type: ["object", "null"],
+          properties: {},
+          required: ["name"],
+          anyOf: [objectBranch, { type: "null" }],
+        },
+        constrained: {
+          type: "object",
+          properties: { name: { type: "string", minLength: 2 } },
+          required: ["name"],
+          anyOf: [objectBranch],
+        },
+      },
+    };
+    const result = convertResponsesToOpenAI({
+      model: "gemini-4-neon",
+      input: "test",
+      tools: [{ type: "function", name: "test_tool", parameters }],
+    });
+    expect(result.tools?.[0].function.parameters).toEqual(parameters);
+  });
+
+  it("ensures top-level object parameters include properties for Gemini without changing nested objects or other models", () => {
+    const bareObject = { type: "object" };
+    const schemaOnly = { $schema: "http://json-schema.org/draft-07/schema#" };
+    const nestedBare = {
+      type: "object",
+      properties: { extra: { type: "object" } },
+    };
+    const tools = [
+      { type: "function" as const, name: "bare_tool", parameters: bareObject },
+      { type: "function" as const, name: "playwright_like", parameters: schemaOnly },
+      { type: "function" as const, name: "nested_tool", parameters: nestedBare },
+    ];
+
+    const gemini = convertResponsesToOpenAI({
+      model: "gemini-4-neon",
+      input: "test",
+      tools,
+    });
+    expect(gemini.tools?.map((t) => t.function.parameters)).toEqual([
+      { type: "object", properties: {} },
+      { $schema: "http://json-schema.org/draft-07/schema#", type: "object", properties: {} },
+      nestedBare,
+    ]);
+    expect(bareObject).toEqual({ type: "object" });
+
+    const nonGemini = convertResponsesToOpenAI({
+      model: "grok-4.7",
+      input: "test",
+      tools,
+    });
+    expect(nonGemini.tools?.map((t) => t.function.parameters)).toEqual([
+      bareObject,
+      schemaOnly,
+      nestedBare,
+    ]);
+  });
+
   it("flattens a string `input` into a single user message after instructions", () => {
     const result = convertResponsesToOpenAI({
       model: "gpt-5",

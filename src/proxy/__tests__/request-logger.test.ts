@@ -185,4 +185,32 @@ describe('request-logger middleware', () => {
     expect(entry.upstreamError).toEqual({ status: 502, body: 'bad gateway' })
     expect(entry.error).toBe('Copilot Anthropic Messages error (502): bad gateway')
   })
+
+  it('emits an updated entry with the same id when updateRequestLog is called after response returns', async () => {
+    const logCallback = vi.fn()
+    const app = new Hono()
+    let updater: ((patch: { inputTokens?: number; outputTokens?: number; error?: string }) => void) | undefined
+
+    app.use('*', createRequestLogger(logCallback))
+    app.post('/stream', (c) => {
+      c.set('loggedModel', 'openai/gpt-6.3-astra')
+      c.set('loggedStream', true)
+      c.set('loggedInputTokens', 10)
+      updater = c.get('updateRequestLog')
+      return c.text('ok')
+    })
+
+    await app.request('/stream', { method: 'POST' })
+    expect(logCallback).toHaveBeenCalledTimes(1)
+    const initial = logCallback.mock.calls[0][0]
+    expect(initial.inputTokens).toBe(10)
+    expect(initial.outputTokens).toBeUndefined()
+
+    updater?.({ inputTokens: 42, outputTokens: 17 })
+    expect(logCallback).toHaveBeenCalledTimes(2)
+    const updated = logCallback.mock.calls[1][0]
+    expect(updated.id).toBe(initial.id)
+    expect(updated.inputTokens).toBe(42)
+    expect(updated.outputTokens).toBe(17)
+  })
 })

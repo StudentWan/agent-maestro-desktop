@@ -2,6 +2,15 @@ import type { Context, Next } from "hono";
 import { truncateUpstreamBody } from "../../copilot/upstream-error";
 import type { RequestLogEntry, UpstreamErrorInfo } from "../../shared/types";
 
+export type RequestLogPatch = Partial<
+  Pick<
+    RequestLogEntry,
+    "status" | "durationMs" | "inputTokens" | "outputTokens" | "error" | "upstreamError"
+  >
+>;
+
+export type RequestLogUpdater = (patch: RequestLogPatch) => void;
+
 type LogCallback = (entry: RequestLogEntry) => void;
 
 /**
@@ -20,6 +29,12 @@ declare module "hono" {
     loggedThinkingLevel: string;
     loggedError: string;
     loggedUpstreamError: UpstreamErrorInfo;
+    /**
+     * Optional updater for streaming handlers whose final usage, duration, or
+     * mid-stream errors are only known after Hono`s `stream()` response has
+     * already been returned to the middleware.
+     */
+    updateRequestLog: RequestLogUpdater;
   }
 }
 
@@ -47,6 +62,23 @@ export function createRequestLogger(onLog: LogCallback) {
   return async (c: Context, next: Next) => {
     const start = Date.now();
     const id = `req_${++requestCounter}`;
+    let currentEntry: RequestLogEntry | null = null;
+    const pendingPatches: RequestLogPatch[] = [];
+
+    const applyPatch = (patch: RequestLogPatch) => {
+      if (!currentEntry) {
+        pendingPatches.push(patch);
+        return;
+      }
+      currentEntry = {
+        ...currentEntry,
+        ...patch,
+        durationMs: patch.durationMs ?? Date.now() - start,
+      };
+      onLog(currentEntry);
+    };
+
+    c.set("updateRequestLog", applyPatch);
 
     await next();
 
@@ -69,7 +101,7 @@ export function createRequestLogger(onLog: LogCallback) {
       error = await readErrorResponseBody(c.res);
     }
 
-    const entry: RequestLogEntry = {
+    let entry: RequestLogEntry = {
       id,
       timestamp: start,
       method: c.req.method,
@@ -84,6 +116,14 @@ export function createRequestLogger(onLog: LogCallback) {
       error,
       upstreamError,
     };
+
+    for (const patch of pendingPatches) {
+      entry = {
+        ...entry,
+        ...patch,
+      };
+    }
+    currentEntry = entry;
 
     onLog(entry);
   };

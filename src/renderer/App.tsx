@@ -26,6 +26,7 @@ export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [logs, setLogs] = useState<RequestLogEntry[]>([]);
   const [agents, setAgents] = useState<AgentDescriptor[]>([]);
+  const [configRevision, setConfigRevision] = useState(0);
 
   // Load initial state
   useEffect(() => {
@@ -43,7 +44,16 @@ export default function App() {
       // Token refresh still happens in background, no UI update needed
     });
     const unsubLog = api.onRequestLog((log) => {
-      setLogs((prev) => [log as RequestLogEntry, ...prev].slice(0, MAX_LOGS));
+      const incoming = log as RequestLogEntry;
+      setLogs((prev) => {
+        const idx = prev.findIndex((item) => item.id === incoming.id);
+        if (idx !== -1) {
+          const next = prev.slice();
+          next[idx] = incoming;
+          return next;
+        }
+        return [incoming, ...prev].slice(0, MAX_LOGS);
+      });
     });
 
     return () => {
@@ -77,6 +87,10 @@ export default function App() {
 
   const handleStopProxy = useCallback(async () => {
     await api.stopProxy();
+  }, []);
+
+  const handleCodexConfigChanged = useCallback(() => {
+    setConfigRevision((prev) => prev + 1);
   }, []);
 
   return (
@@ -114,13 +128,13 @@ export default function App() {
                 agent={agent}
                 authenticated={authStatus.authenticated}
                 proxyRunning={proxyStatus.running}
-                configReloadKey={config?.proxyPort ?? null}
+                configReloadKey={`${config?.proxyPort ?? ""}:${configRevision}`}
               />
             ))}
           </div>
         )}
 
-        <SettingsPanel />
+        <SettingsPanel onCodexConfigChanged={handleCodexConfigChanged} />
 
         <CodespacePanel authenticated={authStatus.authenticated} />
 

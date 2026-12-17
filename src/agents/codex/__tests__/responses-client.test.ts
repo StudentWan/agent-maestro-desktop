@@ -627,6 +627,36 @@ describe("CopilotResponsesClient", () => {
         expect(mockFetch).toHaveBeenCalledTimes(1);
         expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual({ ...request, stream: isStream });
       });
+
+      it("surfaces incompatible_encrypted_compaction when Copilot rejects a cross-upstream encrypted compaction item with HTTP 400", async () => {
+        mockFetch.mockResolvedValueOnce(
+          createFetchResponse(
+            {
+              error: {
+                code: "invalid_encrypted_content",
+                message: "The encrypted content for item cmp_openai_1 could not be verified.",
+              },
+            },
+            false,
+            400,
+          ),
+        );
+
+        await expect(
+          client[method]({
+            model: "gpt-6.2-sol",
+            input: [
+              { type: "compaction", encrypted_content: "openai_opaque_compaction" },
+              { role: "user", content: "Continue" },
+            ],
+          }),
+        ).rejects.toMatchObject({
+          name: "IncompatibleEncryptedCompactionError",
+          code: "incompatible_encrypted_compaction",
+        });
+
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
     },
   );
 });

@@ -9,6 +9,9 @@ const store = new Store<StoreSchema>({
     proxyPort: DEFAULT_PROXY_PORT,
     autoStart: true,
     showCodexGeminiReasoning: true,
+    codexRequiresOpenaiAuth: false,
+    codexOpenaiPassthrough: false,
+    codexShowLegacyModels: false,
     minimizeToTray: true,
     selectedModels: {},
     selectedModelContextWindows: {},
@@ -70,6 +73,30 @@ export function getShowCodexGeminiReasoning(): boolean {
 
 export function setShowCodexGeminiReasoning(enabled: boolean): void {
   store.set("showCodexGeminiReasoning", enabled);
+}
+
+export function getCodexRequiresOpenaiAuth(): boolean {
+  return store.get("codexRequiresOpenaiAuth");
+}
+
+export function setCodexRequiresOpenaiAuth(enabled: boolean): void {
+  store.set("codexRequiresOpenaiAuth", enabled);
+}
+
+export function getCodexOpenaiPassthrough(): boolean {
+  return store.get("codexOpenaiPassthrough");
+}
+
+export function setCodexOpenaiPassthrough(enabled: boolean): void {
+  store.set("codexOpenaiPassthrough", enabled);
+}
+
+export function getCodexShowLegacyModels(): boolean {
+  return store.get("codexShowLegacyModels");
+}
+
+export function setCodexShowLegacyModels(enabled: boolean): void {
+  store.set("codexShowLegacyModels", enabled);
 }
 
 export function getMinimizeToTray(): boolean {

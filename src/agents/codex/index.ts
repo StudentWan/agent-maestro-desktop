@@ -11,10 +11,16 @@
 import type { Hono } from "hono";
 import type { CopilotClient } from "../../copilot/client";
 import type { TokenManager } from "../../copilot/token-manager";
-import { getShowCodexGeminiReasoning } from "../../store/app-store";
+import {
+  getCodexOpenaiPassthrough,
+  getCodexRequiresOpenaiAuth,
+  getCodexShowLegacyModels,
+  getShowCodexGeminiReasoning,
+} from "../../store/app-store";
 import type { AgentModelInfo, AgentPlugin } from "../types";
 import {
   applyCodexConfig,
+  createCatalogSyncCoordinator,
   getCodexConfigSnippet,
   removeCodexConfig,
   syncCodexModelCatalog,
@@ -30,6 +36,19 @@ import {
 import { registerCodexModelsRoute } from "./routes/models";
 import { registerResponsesRoute } from "./routes/responses";
 import { CopilotResponsesClient } from "./responses-client";
+import {
+  OpenAIPassthroughClient,
+  loadOpenAICodexCatalogEntries,
+} from "./openai-passthrough";
+
+const openAIPassthroughClient = new OpenAIPassthroughClient();
+
+const syncCodexCatalogGuarded = createCatalogSyncCoordinator({
+  isPassthroughEnabled: getCodexOpenaiPassthrough,
+  loadOpenAIEntries: () =>
+    loadOpenAICodexCatalogEntries({ includeLegacy: getCodexShowLegacyModels() }),
+  syncCatalog: syncCodexModelCatalog,
+});
 
 export const codexPlugin: AgentPlugin = {
   id: "codex",
@@ -51,34 +70,50 @@ export const codexPlugin: AgentPlugin = {
       return {
         responses: new CopilotResponsesClient(client.getTokenManager()),
         chat: client,
+        openai: openAIPassthroughClient,
+        isOpenAIPassthroughEnabled: getCodexOpenaiPassthrough,
+        allowLegacyModels: getCodexShowLegacyModels,
         showGeminiReasoning: getShowCodexGeminiReasoning(),
       };
     });
-    registerCodexModelsRoute(app, () => {
-      const client = getClient();
-      if (!client) return null;
-      return client.getTokenManager();
-    });
+    registerCodexModelsRoute(
+      app,
+      () => {
+        const client = getClient();
+        if (!client) return null;
+        return client.getTokenManager();
+      },
+      {
+        getIncludeLegacyModels: getCodexShowLegacyModels,
+        getAdditionalOpenAIEntries: async () => {
+          if (!getCodexOpenaiPassthrough()) return [];
+          return loadOpenAICodexCatalogEntries({
+            includeLegacy: getCodexShowLegacyModels(),
+          });
+        },
+      },
+    );
   },
 
   async fetchModels(tokenManager: TokenManager): Promise<AgentModelInfo[]> {
-    const models = await fetchAvailableCodexModels(tokenManager);
-    try {
-      await syncCodexModelCatalog(models);
-    } catch (error) {
-      console.warn(
-        "[CodexPlugin] Failed to sync Codex model_catalog_json:",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    return models;
+    const models = await fetchAvailableCodexModels(tokenManager, {
+      includeLegacy: getCodexShowLegacyModels(),
+    });
+    return syncCodexCatalogGuarded(models);
   },
 
   localConfig: {
-    apply: applyCodexConfig,
+    apply: (port) =>
+      applyCodexConfig(port, {
+        requiresOpenaiAuth: getCodexRequiresOpenaiAuth(),
+      }),
     remove: removeCodexConfig,
     writeModel: writeModelToCodexConfig,
-    getSnippet: getCodexConfigSnippet,
+    getSnippet: (port, modelId, options) =>
+      getCodexConfigSnippet(port, modelId, {
+        ...options,
+        requiresOpenaiAuth: getCodexRequiresOpenaiAuth(),
+      }),
   },
 
   remoteConfig: {

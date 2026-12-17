@@ -1,10 +1,21 @@
-/** Request-local recovery for Copilot history issued to another connection. */
+/** Request-local recovery for history issued to another connection or upstream provider. */
 export function isHistoryOwnershipError(status: number, text: string): boolean {
   if (status !== 400 && status !== 401) return false;
   try {
-    const message = JSON.parse(text)?.error?.message;
-    return message === "input item does not belong to this connection" ||
-      message === "input item ID does not belong to this connection";
+    const parsed = JSON.parse(text);
+    const code = typeof parsed?.error?.code === "string"
+      ? parsed.error.code
+      : "";
+    const message = typeof parsed?.error?.message === "string"
+      ? parsed.error.message
+      : "";
+    if (status === 400 && code === "invalid_encrypted_content") {
+      return true;
+    }
+    return (
+      message === "input item does not belong to this connection" ||
+      message === "input item ID does not belong to this connection"
+    );
   } catch {
     return false;
   }
@@ -14,6 +25,34 @@ interface HistoryRecovery {
   body: Record<string, unknown>;
   removedIds: number;
   removedReasoning: number;
+}
+
+const COMPACTION_ITEM_TYPES = new Set([
+  "compaction",
+  "compaction_summary",
+  "context_compaction",
+]);
+
+/**
+ * Detect whether a Responses `input` history contains an opaque encrypted
+ * compaction item that cannot be decrypted by a different upstream provider
+ * or translated to ChatCompletions.
+ */
+export function hasEncryptedCompactionItem(input: unknown): boolean {
+  if (!Array.isArray(input)) return false;
+  for (const item of input) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (
+      typeof record.type === "string" &&
+      COMPACTION_ITEM_TYPES.has(record.type) &&
+      typeof record.encrypted_content === "string" &&
+      record.encrypted_content.trim().length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const OPTIONAL_ID_TYPES = new Set([

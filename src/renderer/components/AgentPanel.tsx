@@ -39,7 +39,7 @@ export default function AgentPanel({
   return (
     <div className="bg-gray-800 rounded-lg p-4 border border-gray-700 space-y-4">
       <h2 className="text-lg font-semibold">{agent.displayName}</h2>
-      <AgentModelSelector agent={agent} />
+      <AgentModelSelector agent={agent} reloadKey={configReloadKey} />
       {proxyRunning && (
         <AgentConfigPanel agent={agent} reloadKey={configReloadKey} />
       )}

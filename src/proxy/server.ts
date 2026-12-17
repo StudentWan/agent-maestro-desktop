@@ -24,6 +24,7 @@ export class ProxyServer {
   private copilotClient: CopilotClient | null = null;
   private onLogCallback?: (entry: RequestLogEntry) => void;
   private requestCount = 0;
+  private countedRequestIds = new Set<string>();
   private readonly plugins: readonly AgentPlugin[];
 
   constructor(port: number, plugins: readonly AgentPlugin[]) {
@@ -106,7 +107,16 @@ export class ProxyServer {
 
     // Request logging
     this.app.use("*", createRequestLogger((entry) => {
-      this.requestCount++;
+      if (!this.countedRequestIds.has(entry.id)) {
+        this.countedRequestIds.add(entry.id);
+        // Bound memory for long-running sessions; only recent in-flight
+        // streaming updates need deduplication against the initial log emit.
+        if (this.countedRequestIds.size > 1000) {
+          const oldest = this.countedRequestIds.values().next().value;
+          if (oldest) this.countedRequestIds.delete(oldest);
+        }
+        this.requestCount++;
+      }
       this.onLogCallback?.(entry);
     }));
   }
