@@ -67,6 +67,58 @@ describe("convertResponsesToOpenAI", () => {
     expect(nonGemini.tools?.[0].function.parameters).toEqual(parameters);
   });
 
+  it("normalizes WorkIQ retrieve-style unions that omit parent properties and omit type on anyOf branches", () => {
+    const items = {
+      type: ["object", "null"],
+      required: ["name"],
+      anyOf: [
+        {
+          properties: {
+            name: { const: "People" },
+            include_related_content: { type: ["boolean", "null"] },
+          },
+        },
+        {
+          properties: {
+            name: { const: "Meetings" },
+            items_by_id: { type: ["array", "null"], items: { type: ["object", "null"] } },
+          },
+        },
+      ],
+    };
+    const parameters = {
+      type: "object",
+      properties: { capabilities: { type: ["array", "null"], items } },
+      required: ["query"],
+    };
+    const result = convertResponsesToOpenAI({
+      model: "gemini-4-neon",
+      input: "test",
+      tools: [{
+        type: "namespace",
+        name: "mcp__workiq",
+        tools: [{ type: "function", name: "retrieve", parameters }],
+      }],
+    });
+
+    expect(result.tools?.[0].function.parameters).toEqual({
+      type: "object",
+      properties: {
+        capabilities: {
+          type: ["array", "null"],
+          items: {
+            anyOf: [
+              { ...items.anyOf[0], type: "object", required: ["name"] },
+              { ...items.anyOf[1], type: "object", required: ["name"] },
+              { type: "null" },
+            ],
+          },
+        },
+      },
+      required: ["query"],
+    });
+  });
+
   it("keeps Gemini unions unchanged when a branch admits null or parent properties constrain the union", () => {
     const objectBranch = { type: "object", properties: { name: { type: "string" } } };
     const parameters = {
