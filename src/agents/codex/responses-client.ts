@@ -32,7 +32,12 @@ import {
   buildCopilotStreamHeaders,
 } from "../../copilot/headers";
 import { CopilotUpstreamError, truncateUpstreamBody } from "../../copilot/upstream-error";
-import { isHistoryOwnershipError, prepareHistoryRecovery } from "./responses-history";
+import {
+  hasEncryptedCompactionItem,
+  isHistoryOwnershipError,
+  prepareHistoryRecovery,
+} from "./responses-history";
+import { IncompatibleEncryptedCompactionError } from "./converter/responses-to-openai";
 import {
   flattenResponsesTools,
   isEmptyToolNameMapping,
@@ -265,7 +270,8 @@ export class CopilotResponsesClient {
       }
 
       const text = await response.text();
-      if (attempt === 0 && isHistoryOwnershipError(response.status, text)) {
+      const isOwnershipError = isHistoryOwnershipError(response.status, text);
+      if (attempt === 0 && isOwnershipError) {
         const recovery = prepareHistoryRecovery(requestBody);
         if (recovery) {
           console.warn(
@@ -275,6 +281,15 @@ export class CopilotResponsesClient {
           requestBody = { ...recovery.body, stream };
           continue;
         }
+      }
+      if (
+        response.status === 400 &&
+        isOwnershipError &&
+        hasEncryptedCompactionItem((requestBody as { input?: unknown }).input)
+      ) {
+        throw new IncompatibleEncryptedCompactionError(
+          "This session contains an encrypted compaction item from another upstream that Copilot cannot decrypt. Switch back to the original model to summarize, or start a new chat.",
+        );
       }
       throw new CopilotUpstreamError(
         `Copilot Responses API${stream ? " stream" : ""} error (${response.status})`,

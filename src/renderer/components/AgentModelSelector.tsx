@@ -3,6 +3,7 @@ import type { AgentDescriptor, AgentModelInfo } from "../../agents/types";
 
 interface Props {
   agent: AgentDescriptor;
+  reloadKey?: unknown;
 }
 
 const api = window.copilotBridge;
@@ -12,7 +13,7 @@ const api = window.copilotBridge;
  * Claude-only. Identical UX, but every IPC call carries the agent id so
  * the same component renders for any future agent without modification.
  */
-export default function AgentModelSelector({ agent }: Props) {
+export default function AgentModelSelector({ agent, reloadKey }: Props) {
   const [models, setModels] = useState<AgentModelInfo[]>([]);
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -64,7 +65,7 @@ export default function AgentModelSelector({ agent }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [agent.id]);
+  }, [agent.id, reloadKey]);
 
   const handleModelChange = useCallback(
     (e: React.ChangeEvent<HTMLSelectElement>) => {

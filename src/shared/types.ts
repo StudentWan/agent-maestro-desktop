@@ -123,6 +123,8 @@ export interface StoreSchema {
   autoStart: boolean;
   showCodexGeminiReasoning: boolean;
   codexRequiresOpenaiAuth: boolean;
+  codexOpenaiPassthrough: boolean;
+  codexShowLegacyModels: boolean;
   minimizeToTray: boolean;
   /**
    * Per-agent selected model id. Keys are agent ids (e.g. "claude",

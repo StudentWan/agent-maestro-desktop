@@ -327,8 +327,46 @@ function appendInputItems(
       continue;
     }
 
+    if (
+      item.type === "compaction" ||
+      item.type === "compaction_summary" ||
+      item.type === "context_compaction"
+    ) {
+      const record = item as unknown as Record<string, unknown>;
+      const plaintextSummary =
+        typeof record.summary === "string" && record.summary.trim().length > 0
+          ? record.summary.trim()
+          : typeof record.content === "string" && record.content.trim().length > 0
+            ? record.content.trim()
+            : null;
+      if (plaintextSummary) {
+        messages.push({
+          role: "assistant",
+          content: `[Previous context summary]\n${plaintextSummary}`,
+        });
+        continue;
+      }
+      if (
+        typeof record.encrypted_content === "string" &&
+        record.encrypted_content.trim().length > 0
+      ) {
+        throw new IncompatibleEncryptedCompactionError();
+      }
+      continue;
+    }
+
     // Unknown item type — ignore rather than blow up. Future Responses
     // additions (e.g. reasoning, additional_tools, refusal) remain transparent.
+  }
+}
+
+export class IncompatibleEncryptedCompactionError extends Error {
+  readonly code = "incompatible_encrypted_compaction";
+  constructor(
+    message = "This session contains an encrypted compaction item that cannot be converted for non-Responses models. Switch back to the original model to summarize, or start a new chat.",
+  ) {
+    super(message);
+    this.name = "IncompatibleEncryptedCompactionError";
   }
 }
 

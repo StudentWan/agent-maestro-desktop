@@ -50,6 +50,14 @@ const api = {
     ipcRenderer.invoke("settings:get-codex-requires-openai-auth" satisfies IpcChannels),
   setCodexRequiresOpenaiAuth: (enabled: boolean): Promise<void> =>
     ipcRenderer.invoke("settings:set-codex-requires-openai-auth" satisfies IpcChannels, enabled),
+  getCodexOpenaiPassthrough: (): Promise<boolean> =>
+    ipcRenderer.invoke("settings:get-codex-openai-passthrough" satisfies IpcChannels),
+  setCodexOpenaiPassthrough: (enabled: boolean): Promise<void> =>
+    ipcRenderer.invoke("settings:set-codex-openai-passthrough" satisfies IpcChannels, enabled),
+  getCodexShowLegacyModels: (): Promise<boolean> =>
+    ipcRenderer.invoke("settings:get-codex-show-legacy-models" satisfies IpcChannels),
+  setCodexShowLegacyModels: (enabled: boolean): Promise<void> =>
+    ipcRenderer.invoke("settings:set-codex-show-legacy-models" satisfies IpcChannels, enabled),
 
   // Events from main process
   onAuthStatusChanged: (callback: (status: unknown) => void) => {

@@ -1711,4 +1711,324 @@ describe("codex responses route", () => {
       resetCodexModelRoutingCache();
     }
   });
+
+  it("routes openai/* models to the OpenAI passthrough client (streaming and non-streaming), preserves response headers, and gates behind toggle", async () => {
+    const upstreamSse =
+      `event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"id":"resp_oa"}}\n\n` +
+      `event: response.completed\ndata: {"type":"response.completed","sequence_number":1,"response":{"id":"resp_oa","status":"completed","usage":{"input_tokens":20,"output_tokens":7}}}\n\n`;
+
+    const copilotResponses = makeClient({});
+    const copilotChat = { chatCompletion: vi.fn(), chatCompletionStream: vi.fn() };
+    const openaiCreateStream = vi.fn().mockResolvedValue(
+      new Response(new TextEncoder().encode(upstreamSse), {
+        status: 200,
+        headers: {
+          "content-type": "text/event-stream",
+          "x-codex-turn-state": "sticky-turn-1",
+          "x-request-id": "req_oa_1",
+        },
+      }),
+    );
+    const openaiCreate = vi.fn().mockResolvedValue({
+      id: "resp_oa_json",
+      status: "completed",
+      output: [],
+      usage: { input_tokens: 15, output_tokens: 6 },
+    });
+
+    let passthroughEnabled = false;
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: copilotResponses,
+      chat: copilotChat,
+      openai: {
+        createResponse: openaiCreate,
+        createResponseStream: openaiCreateStream,
+      },
+      isOpenAIPassthroughEnabled: () => passthroughEnabled,
+    }));
+
+    // Regression #1: disabled toggle MUST fail fast with 403 and NEVER call OpenAI or Copilot.
+    const blockedRes = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "openai/gpt-6.3-astra", input: "hello", stream: true }),
+    });
+    expect(blockedRes.status).toBe(403);
+    expect((await blockedRes.json()).error.code).toBe("openai_passthrough_disabled");
+    expect(openaiCreateStream).not.toHaveBeenCalled();
+    expect(copilotResponses.createResponseStream).not.toHaveBeenCalled();
+
+    // Enable toggle: streaming preserves x-codex-turn-state & x-request-id.
+    passthroughEnabled = true;
+    const streamRes = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer chatgpt-token",
+        "chatgpt-account-id": "acct-1",
+      },
+      body: JSON.stringify({
+        model: "openai/gpt-6.3-astra",
+        input: "hello",
+        stream: true,
+      }),
+    });
+
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get("Content-Type")).toContain("text/event-stream");
+    expect(streamRes.headers.get("x-codex-turn-state")).toBe("sticky-turn-1");
+    expect(streamRes.headers.get("x-request-id")).toBe("req_oa_1");
+    expect(await streamRes.text()).toBe(upstreamSse);
+    expect(openaiCreateStream).toHaveBeenCalledTimes(1);
+    const forwardedHeaders = openaiCreateStream.mock.calls[0][1] as Headers;
+    expect(forwardedHeaders.get("authorization")).toBe("Bearer chatgpt-token");
+    expect(forwardedHeaders.get("chatgpt-account-id")).toBe("acct-1");
+    expect(copilotResponses.createResponseStream).not.toHaveBeenCalled();
+    expect(copilotChat.chatCompletionStream).not.toHaveBeenCalled();
+
+    const nonStreamRes = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "openai/gpt-6.3-astra",
+        input: "hello",
+        stream: false,
+      }),
+    });
+
+    expect(nonStreamRes.status).toBe(200);
+    expect(await nonStreamRes.json()).toMatchObject({ id: "resp_oa_json" });
+    expect(openaiCreate).toHaveBeenCalledTimes(1);
+    expect(copilotResponses.createResponse).not.toHaveBeenCalled();
+  });
+
+  it("propagates HTTP 401 and 429 + Retry-After verbatim for OpenAI passthrough instead of wrapping in 200 SSE", async () => {
+    const { OpenAIPassthroughError } = await import("../openai-passthrough");
+    const logged: Array<{ status: number; error?: string; upstreamError?: { status: number; body: string } }> = [];
+
+    const openaiCreateStream = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new OpenAIPassthroughError({
+          status: 401,
+          errorType: "authentication_error",
+          errorCode: "token_expired",
+          safeMessage: "Access token expired",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new OpenAIPassthroughError({
+          status: 429,
+          errorType: "rate_limit_error",
+          errorCode: "rate_limit_exceeded",
+          safeMessage: "Rate limit exceeded",
+          responseHeaders: { "retry-after": "30", "x-request-id": "req_429" },
+        }),
+      );
+
+    const app = new Hono();
+    app.use("*", createRequestLogger((entry) => logged.push(entry)));
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      openai: {
+        createResponse: vi.fn(),
+        createResponseStream: openaiCreateStream,
+      },
+      isOpenAIPassthroughEnabled: () => true,
+    }));
+
+    // 401 must be HTTP 401 (so Codex refreshes OAuth token), never 200 SSE.
+    const res401 = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "openai/gpt-6.3-astra", input: "hi", stream: true }),
+    });
+    expect(res401.status).toBe(401);
+    expect(await res401.json()).toEqual({
+      error: {
+        type: "authentication_error",
+        code: "token_expired",
+        message: "Access token expired",
+      },
+    });
+
+    // 429 must be HTTP 429 + Retry-After preserved.
+    const res429 = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "openai/gpt-6.3-astra", input: "hi", stream: true }),
+    });
+    expect(res429.status).toBe(429);
+    expect(res429.headers.get("retry-after")).toBe("30");
+    expect(res429.headers.get("x-request-id")).toBe("req_429");
+    expect(logged.map((l) => l.status)).toEqual([401, 429]);
+  });
+
+  it("rejects encrypted compaction items explicitly on Gemini ChatCompletions instead of silently dropping history", async () => {
+    const app = new Hono();
+    const chatCompletion = vi.fn();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion, chatCompletionStream: vi.fn() },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: [
+          { type: "compaction", encrypted_content: "opaque-ciphertext" },
+          { type: "message", role: "user", content: [{ type: "input_text", text: "Continue" }] },
+        ],
+        stream: false,
+      }),
+    });
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.code).toBe("incompatible_encrypted_compaction");
+    expect(chatCompletion).not.toHaveBeenCalled();
+  });
+
+  it("updates request-logger with final stream usage and emits cleanly delimited response.failed on mid-stream error", async () => {
+    const logged: Array<{
+      id: string;
+      status: number;
+      inputTokens?: number;
+      outputTokens?: number;
+      error?: string;
+    }> = [];
+
+    const sseSuccess =
+      `event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"id":"resp_usage"}}\n\n` +
+      `event: response.completed\ndata: {"type":"response.completed","sequence_number":1,"response":{"id":"resp_usage","status":"completed","usage":{"input_tokens":35,"output_tokens":15}}}\n\n`;
+
+    let pullCount = 0;
+    const brokenStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pullCount++;
+        if (pullCount === 1) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              `event: response.created\ndata: {"type":"response.created","sequence_number":2,"response":{"id":"resp_cut"}}\n\n` +
+                `event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial`,
+            ),
+          );
+          return;
+        }
+        controller.error(new Error("socket reset"));
+      },
+    });
+
+    const openaiCreateStream = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(new TextEncoder().encode(sseSuccess), {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(brokenStream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+      );
+
+    const app = new Hono();
+    app.use("*", createRequestLogger((entry) => logged.push(entry)));
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      openai: {
+        createResponse: vi.fn(),
+        createResponseStream: openaiCreateStream,
+      },
+      isOpenAIPassthroughEnabled: () => true,
+    }));
+
+    const okRes = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "openai/gpt-6.3-astra", input: "hi", stream: true }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.text()).toBe(sseSuccess);
+
+    const okUpdates = logged.filter((e) => e.id === logged[0].id);
+    const okFinal = okUpdates[okUpdates.length - 1];
+    expect(okFinal.inputTokens).toBe(35);
+    expect(okFinal.outputTokens).toBe(15);
+
+    const failRes = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "openai/gpt-6.3-astra", input: "hi", stream: true }),
+    });
+    expect(failRes.status).toBe(200);
+    const failBody = await failRes.text();
+    // Must separate from the unterminated preceding frame with a blank line.
+    expect(failBody).toContain("\n\nevent: response.failed\ndata: ");
+    expect(failBody).toContain(`"sequence_number":3`);
+    expect(failBody).toContain(`"id":"resp_cut"`);
+    expect(failBody).toContain(`"code":"upstream_stream_interrupted"`);
+
+    const lastLog = logged[logged.length - 1];
+    expect(lastLog.error).toBe("OpenAI upstream stream interrupted before completion");
+  });
+
+  it("rejects legacy models at /codex/v1/responses by default and allows them when allowLegacyModels is enabled", async () => {
+    const createResponse = vi.fn();
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "chatcmpl-legacy",
+      object: "chat.completion",
+      created: 1700000000,
+      model: "gpt-4o",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "Legacy ok" },
+          finish_reason: "stop",
+        },
+      ],
+    });
+    const openaiCreate = vi.fn();
+    let allowLegacy = false;
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({ createResponse }),
+      chat: { chatCompletion, chatCompletionStream: vi.fn() },
+      openai: { createResponse: openaiCreate, createResponseStream: vi.fn() },
+      isOpenAIPassthroughEnabled: () => true,
+      allowLegacyModels: () => allowLegacy,
+    }));
+
+    const blockedCopilot = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4o", input: "hi", stream: false }),
+    });
+    expect(blockedCopilot.status).toBe(400);
+    expect((await blockedCopilot.json()).error.code).toBe("legacy_model_disabled");
+    expect(chatCompletion).not.toHaveBeenCalled();
+
+    const blockedOpenai = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "openai/gpt-4.1-2025-04-14", input: "hi", stream: false }),
+    });
+    expect(blockedOpenai.status).toBe(400);
+    expect((await blockedOpenai.json()).error.code).toBe("legacy_model_disabled");
+    expect(openaiCreate).not.toHaveBeenCalled();
+
+    allowLegacy = true;
+    const allowedRes = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4o", input: "hi", stream: false }),
+    });
+    expect(allowedRes.status).toBe(200);
+    expect(chatCompletion).toHaveBeenCalledTimes(1);
+  });
 });

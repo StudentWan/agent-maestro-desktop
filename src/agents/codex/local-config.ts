@@ -3,6 +3,13 @@ import path from "node:path";
 import os from "node:os";
 import { parse, stringify } from "smol-toml";
 import type { AgentLocalConfigSnippet, AgentModelInfo, AgentWriteModelOptions } from "../types";
+import {
+  formatOpenAIDisplayName,
+  mergeCodexAndOpenAIModels,
+  resolveCodexHome,
+  toOpenAIPassthroughSlug,
+  type OpenAICatalogRawEntry,
+} from "./openai-passthrough";
 
 /**
  * Local writer for `~/.codex/config.toml`.
@@ -38,6 +45,14 @@ import type { AgentLocalConfigSnippet, AgentModelInfo, AgentWriteModelOptions } 
 const CODEX_DIR = path.join(os.homedir(), ".codex");
 const CONFIG_PATH = path.join(CODEX_DIR, "config.toml");
 const MODEL_CATALOG_PATH = path.join(CODEX_DIR, "agent-maestro-models.json");
+
+function getConfigPath(): string {
+  return path.join(resolveCodexHome(), "config.toml");
+}
+
+function getModelCatalogPath(): string {
+  return path.join(resolveCodexHome(), "agent-maestro-models.json");
+}
 
 const PROVIDER_NAME = "agent-maestro";
 const PROVIDER_DISPLAY = "Agent Maestro Desktop";
@@ -111,8 +126,19 @@ async function readFileOrEmpty(filePath: string): Promise<string> {
 }
 
 async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, content, "utf-8");
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`,
+  );
+  try {
+    await fs.writeFile(tmpPath, content, "utf-8");
+    await fs.rename(tmpPath, filePath);
+  } catch (error) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -188,7 +214,7 @@ function stripProvider(existing: CodexConfig): CodexConfig | null {
   if (next.model_provider === PROVIDER_NAME) {
     delete next.model_provider;
   }
-  if (next.model_catalog_json === MODEL_CATALOG_PATH) {
+  if (next.model_catalog_json === MODEL_CATALOG_PATH || next.model_catalog_json === getModelCatalogPath()) {
     delete next.model_catalog_json;
   }
   if (next.model_providers && PROVIDER_NAME in next.model_providers) {
@@ -211,7 +237,7 @@ export async function applyCodexConfig(
   port: number,
   options?: CodexProviderOptions & { configPath?: string },
 ): Promise<void> {
-  const configPath = options?.configPath ?? CONFIG_PATH;
+  const configPath = options?.configPath ?? getConfigPath();
   const raw = await readFileOrEmpty(configPath);
   const existing = parseExisting(raw);
   const merged = mergeProvider(existing, port, null, undefined, {
@@ -228,14 +254,15 @@ export async function applyCodexConfig(
  * Strip our provider keys; preserve everything else the user had.
  */
 export async function removeCodexConfig(_port: number): Promise<void> {
-  const raw = await readFileOrEmpty(CONFIG_PATH);
+  const configPath = getConfigPath();
+  const raw = await readFileOrEmpty(configPath);
   if (!raw) return;
   const existing = parseExisting(raw);
   const next = stripProvider(existing);
   if (next === null) {
-    await writeFileAtomic(CONFIG_PATH, "");
+    await writeFileAtomic(configPath, "");
   } else {
-    await writeFileAtomic(CONFIG_PATH, stringifyCodexConfig(next));
+    await writeFileAtomic(configPath, stringifyCodexConfig(next));
   }
   console.log("[CodexConfig] Removed agent-maestro provider entries");
 }
@@ -256,14 +283,15 @@ export async function writeModelToCodexConfig(
   modelId: string,
   options?: AgentWriteModelOptions,
 ): Promise<void> {
-  const raw = await readFileOrEmpty(CONFIG_PATH);
+  const configPath = getConfigPath();
+  const raw = await readFileOrEmpty(configPath);
   const existing = parseExisting(raw);
   existing.model = modelId;
   const ctx = options?.contextWindow;
   if (typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0) {
     existing.model_context_window = ctx;
   }
-  await writeFileAtomic(CONFIG_PATH, stringifyCodexConfig(existing));
+  await writeFileAtomic(configPath, stringifyCodexConfig(existing));
   console.log(
     `[CodexConfig] Model set to: ${modelId}${
       typeof ctx === "number" ? `, model_context_window=${ctx}` : ""
@@ -354,7 +382,7 @@ function buildCodexCatalogEntry(
 
   // Apply defaults even when a seed exists: v1.4.0 catalogs omitted required
   // ModelInfo fields, so copying them as-is keeps Codex from loading config.
-  const base = {
+  const base: Record<string, unknown> = {
     prefer_websockets: false,
     support_verbosity: true,
     default_verbosity: "low",
@@ -368,6 +396,17 @@ function buildCodexCatalogEntry(
     experimental_supported_tools: [],
     ...(seed ?? fallbackTemplate),
   };
+  // Omit `comp_hash` on synthetic Copilot entries so stale hashes inherited from
+  // old seeds never spuriously trigger `CompHashChanged` auto-compaction when
+  // switching between Copilot models or between Copilot and OpenAI models
+  // (Codex skips `CompHashChanged` whenever either side has `comp_hash: None`).
+  delete base.comp_hash;
+  // Copilot routes go through Agent Maestro`s HTTP SSE proxy (no WebSockets)
+  // and do not support ChatGPT`s internal Responses-Lite protocol (`additional_tools`
+  // + `x-openai-internal-codex-responses-lite`). Never inherit either flag from
+  // older ChatGPT/Codex seed entries.
+  base.prefer_websockets = false;
+  base.use_responses_lite = false;
 
   const isOpenAINative =
     model.id.toLowerCase().startsWith("gpt-") ||
@@ -379,7 +418,7 @@ function buildCodexCatalogEntry(
     model.id.toLowerCase().includes("codex");
 
   return {
-    ...base,
+    ...(base as CodexCatalogModelEntry),
     slug: model.id,
     display_name: model.name || seed?.display_name || model.id,
     description: seed?.description || `${model.name || model.id} via GitHub Copilot`,
@@ -390,28 +429,114 @@ function buildCodexCatalogEntry(
     max_context_window: contextWindow,
     default_reasoning_level: defaultReasoning,
     supported_reasoning_levels: supportedReasoningLevels,
-    supports_search_tool: isOpenAINative ? (base.supports_search_tool ?? true) : false,
+    supports_search_tool: isOpenAINative ? ((base.supports_search_tool as boolean | undefined) ?? true) : false,
+  };
+}
+
+function buildOpenAIPassthroughCatalogEntry(
+  entry: OpenAICatalogRawEntry,
+  priority: number,
+  fallbackTemplate: CodexCatalogSeedEntry | undefined,
+): CodexCatalogModelEntry {
+  const slug = toOpenAIPassthroughSlug(entry.slug);
+  const displayName = formatOpenAIDisplayName(entry.display_name, entry.slug);
+  const supportedReasoningLevels =
+    Array.isArray(entry.supported_reasoning_levels) &&
+    entry.supported_reasoning_levels.length > 0
+      ? entry.supported_reasoning_levels
+      : fallbackTemplate?.supported_reasoning_levels ?? [
+          { effort: "low", description: DEFAULT_REASONING_DESCRIPTIONS.low },
+          { effort: "medium", description: DEFAULT_REASONING_DESCRIPTIONS.medium },
+          { effort: "high", description: DEFAULT_REASONING_DESCRIPTIONS.high },
+        ];
+  const defaultReasoning =
+    typeof entry.default_reasoning_level === "string" &&
+    entry.default_reasoning_level.length > 0
+      ? entry.default_reasoning_level
+      : supportedReasoningLevels[0]?.effort ?? "medium";
+  const contextWindow =
+    typeof entry.context_window === "number" && entry.context_window > 0
+      ? entry.context_window
+      : 272000;
+  const maxContextWindow =
+    typeof entry.max_context_window === "number" && entry.max_context_window > 0
+      ? entry.max_context_window
+      : contextWindow;
+
+  // Never inherit a stale `comp_hash` from `fallbackTemplate` — keep each
+  // official OpenAI model's own authentic `comp_hash` (or omit if absent).
+  const safeFallback: Record<string, unknown> = fallbackTemplate
+    ? { ...fallbackTemplate }
+    : {};
+  delete safeFallback.comp_hash;
+  const base: Record<string, unknown> = {
+    support_verbosity: true,
+    default_verbosity: "low",
+    input_modalities: ["text", "image"],
+    supports_parallel_tool_calls: true,
+    shell_type: "shell_command",
+    minimal_client_version: "0.124.0",
+    base_instructions:
+      "You are a coding assistant. Help the user with software development tasks.",
+    supports_reasoning_summaries: true,
+    truncation_policy: { mode: "tokens" as const, limit: 10000 },
+    experimental_supported_tools: [],
+    ...safeFallback,
+    ...entry,
+  };
+  if (typeof entry.comp_hash === "string" && entry.comp_hash.trim().length > 0) {
+    base.comp_hash = entry.comp_hash.trim();
+  } else {
+    delete base.comp_hash;
+  }
+
+  const baseDescription =
+    typeof entry.description === "string" && entry.description.trim().length > 0
+      ? entry.description.trim()
+      : `${displayName} via OpenAI / ChatGPT`;
+
+  return {
+    ...(base as CodexCatalogModelEntry),
+    slug,
+    display_name: displayName,
+    description: baseDescription,
+    visibility: "list",
+    supported_in_api: entry.supported_in_api !== false,
+    priority,
+    // Force HTTP SSE through Agent Maestro's Hono proxy instead of WebSockets.
+    prefer_websockets: false,
+    context_window: contextWindow,
+    max_context_window: maxContextWindow,
+    default_reasoning_level: defaultReasoning,
+    supported_reasoning_levels: supportedReasoningLevels,
+    supports_search_tool: (base.supports_search_tool as boolean | undefined) ?? true,
   };
 }
 
 /**
- * Sync the discovered Copilot models into a Codex `model_catalog_json` file
+ * Sync the discovered Copilot models (and optional OpenAI official models for
+ * `openai/*` passthrough) into a Codex `model_catalog_json` file
  * (`~/.codex/agent-maestro-models.json`) and point `model_catalog_json` in
  * `~/.codex/config.toml` to it.
  *
  * Codex App reads its model picker list from `model_catalog_json` when
  * configured rather than polling `/codex/v1/models`, so keeping this file
- * synchronized ensures newly discovered models (Gemini, Grok, MAI-Code, etc.)
- * appear in Codex App automatically.
+ * synchronized ensures newly discovered models (Gemini, Grok, MAI-Code, and
+ * OpenAI passthrough models) appear in Codex App automatically.
  */
 export async function syncCodexModelCatalog(
   models: AgentModelInfo[],
-  options?: { configPath?: string; catalogPath?: string },
+  options?: {
+    configPath?: string;
+    catalogPath?: string;
+    openaiCatalogEntries?: OpenAICatalogRawEntry[];
+  },
 ): Promise<void> {
-  if (models.length === 0) return;
+  const openaiEntries = options?.openaiCatalogEntries ?? [];
+  if (models.length === 0 && openaiEntries.length === 0) return;
 
-  const configPath = options?.configPath ?? CONFIG_PATH;
-  const catalogPath = options?.catalogPath ?? MODEL_CATALOG_PATH;
+  const configPath = options?.configPath ?? getConfigPath();
+  const catalogPath = options?.catalogPath ?? getModelCatalogPath();
 
   const rawConfig = await readFileOrEmpty(configPath);
   const existingConfig = parseExisting(rawConfig);
@@ -436,14 +561,36 @@ export async function syncCodexModelCatalog(
   const fallbackTemplate = Array.from(seed.values()).find((m) => m.visibility === "list") ??
     Array.from(seed.values())[0];
 
-  const catalogModels = models.map((model, index) =>
-    buildCodexCatalogEntry(
-      model,
-      index,
-      seed.get(model.id.toLowerCase()),
-      fallbackTemplate,
-    ),
-  );
+  const catalogModels: CodexCatalogModelEntry[] = [];
+  const seenSlugs = new Set<string>();
+
+  for (const model of models) {
+    const key = model.id.toLowerCase();
+    if (seenSlugs.has(key)) continue;
+    seenSlugs.add(key);
+    catalogModels.push(
+      buildCodexCatalogEntry(
+        model,
+        catalogModels.length,
+        seed.get(key),
+        fallbackTemplate,
+      ),
+    );
+  }
+
+  for (const entry of openaiEntries) {
+    const prefixedSlug = toOpenAIPassthroughSlug(entry.slug);
+    const key = prefixedSlug.toLowerCase();
+    if (seenSlugs.has(key)) continue;
+    seenSlugs.add(key);
+    catalogModels.push(
+      buildOpenAIPassthroughCatalogEntry(
+        entry,
+        catalogModels.length,
+        fallbackTemplate,
+      ),
+    );
+  }
 
   await writeFileAtomic(catalogPath, JSON.stringify({ models: catalogModels }, null, 2));
 
@@ -453,7 +600,8 @@ export async function syncCodexModelCatalog(
   }
 
   console.log(
-    `[CodexConfig] Synced ${catalogModels.length} model(s) to ${catalogPath}`,
+    `[CodexConfig] Synced ${catalogModels.length} model(s) to ${catalogPath}` +
+      (openaiEntries.length > 0 ? ` (including ${openaiEntries.length} OpenAI passthrough)` : ""),
   );
 }
 
@@ -478,6 +626,71 @@ export function getCodexConfigSnippet(
       content: stringifyCodexConfig(snippet),
       language: "toml",
     },
+  };
+}
+
+/**
+ * Serialized catalog sync queue with generation tracking so rapid toggles of
+ * `codexOpenaiPassthrough` can never allow an older, slower async fetch to
+ * overwrite `~/.codex/agent-maestro-models.json` with stale `openai/*` entries.
+ */
+export function createCatalogSyncCoordinator(deps: {
+  isPassthroughEnabled: () => boolean;
+  loadOpenAIEntries: () => Promise<OpenAICatalogRawEntry[]>;
+  syncCatalog: typeof syncCodexModelCatalog;
+}) {
+  let latestGeneration = 0;
+  let queue: Promise<void> = Promise.resolve();
+  let lastCommittedOpenAIEntries: OpenAICatalogRawEntry[] = [];
+
+  return async function syncWithGuard(
+    copilotModels: AgentModelInfo[],
+  ): Promise<AgentModelInfo[]> {
+    const generation = ++latestGeneration;
+    let openaiEntries: OpenAICatalogRawEntry[] = [];
+
+    if (deps.isPassthroughEnabled()) {
+      try {
+        openaiEntries = await deps.loadOpenAIEntries();
+      } catch (error) {
+        console.warn(
+          "[CodexPlugin] Failed to load OpenAI catalog entries:",
+          error instanceof Error ? error.message : String(error),
+        );
+        openaiEntries = [];
+      }
+    }
+
+    const effectiveEntries =
+      generation === latestGeneration && deps.isPassthroughEnabled()
+        ? openaiEntries
+        : [];
+
+    const writeTask = queue.then(async () => {
+      if (generation !== latestGeneration) return;
+      const entriesAtWrite = deps.isPassthroughEnabled() ? effectiveEntries : [];
+      lastCommittedOpenAIEntries = entriesAtWrite;
+      try {
+        await deps.syncCatalog(copilotModels, {
+          openaiCatalogEntries: entriesAtWrite,
+        });
+      } catch (error) {
+        console.warn(
+          "[CodexPlugin] Failed to sync Codex model_catalog_json:",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    });
+    queue = writeTask.catch(() => {});
+    await writeTask;
+
+    const returnedOpenAIEntries = deps.isPassthroughEnabled()
+      ? generation === latestGeneration
+        ? effectiveEntries
+        : lastCommittedOpenAIEntries
+      : [];
+
+    return mergeCodexAndOpenAIModels(copilotModels, returnedOpenAIEntries);
   };
 }
 

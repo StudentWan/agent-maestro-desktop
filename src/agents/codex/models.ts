@@ -11,10 +11,11 @@ import type { AgentModelInfo } from "../types";
 
 const LEGACY_COPILOT_MODELS_URL = "https://api.githubcopilot.com/models";
 
-interface CopilotModelEntry {
+export interface CopilotModelEntry {
   id: string;
   name: string;
   version: string;
+  model_picker_enabled?: boolean;
   supported_endpoints?: string[];
   capabilities?: {
     type?: string;
@@ -59,9 +60,15 @@ const chatCompletionsOnlyOverrides = new Set<string>();
  * unsupported model is recoverable, missing all Codex models breaks the
  * UX completely).
  */
+export interface FetchCodexModelsOptions {
+  includeLegacy?: boolean;
+}
+
 export async function fetchAvailableCodexModels(
   tokenManager: TokenManager,
+  options?: FetchCodexModelsOptions,
 ): Promise<AgentModelInfo[]> {
+  const includeLegacy = options?.includeLegacy === true;
   const tokenBundle = await resolveTokenBundle(tokenManager);
   const modelsUrl = resolveCopilotModelsUrl(tokenBundle.baseUrl);
 
@@ -96,7 +103,7 @@ export async function fetchAvailableCodexModels(
   );
 
   const codexModels = allModels
-    .filter((m) => isSupportedCodexModel(m))
+    .filter((m) => isSupportedCodexModel(m, { includeLegacy }))
     .map((m) => {
       if (Array.isArray(m.supported_endpoints) && m.supported_endpoints.length > 0) {
         modelEndpointsCache.set(m.id.toLowerCase(), m.supported_endpoints);
@@ -162,9 +169,43 @@ function resolveCopilotModelsUrl(baseUrl: string): string {
  * Models that don't speak Copilot's native `/responses` endpoint are routed
  * through the Responses <-> ChatCompletions converter in `routes/responses.ts`.
  */
-export function isSupportedCodexModel(modelOrId: string | CopilotModelEntry): boolean {
+const DATED_SNAPSHOT_SUFFIX = /-(?:20\d{2}-\d{2}-\d{2}|\d{4})(?:-preview)?$/i;
+
+/**
+ * Identify legacy or dated-snapshot models (GPT-3.5, GPT-4/4o/4.1, dated
+ * snapshots, and picker-hidden aliases) that are disabled by default. Users can
+ * opt back in via the "Show legacy Codex models" setting.
+ */
+export function isLegacyCodexModel(modelOrId: string | CopilotModelEntry): boolean {
+  if (typeof modelOrId !== "string" && modelOrId.model_picker_enabled === false) {
+    return true;
+  }
+  const id = (typeof modelOrId === "string" ? modelOrId : modelOrId.id).toLowerCase().trim();
+  if (!id) return false;
+  if (DATED_SNAPSHOT_SUFFIX.test(id)) return true;
+  if (id === "gpt-3.5-turbo" || id.startsWith("gpt-3.5-")) return true;
+  if (
+    id === "gpt-4" ||
+    id === "gpt-4o" ||
+    id === "gpt-4.1" ||
+    id.startsWith("gpt-4-") ||
+    id.startsWith("gpt-4o-") ||
+    id.startsWith("gpt-4.1-")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isSupportedCodexModel(
+  modelOrId: string | CopilotModelEntry,
+  options?: { includeLegacy?: boolean },
+): boolean {
   const id = (typeof modelOrId === "string" ? modelOrId : modelOrId.id).toLowerCase();
   if (!id || id.includes("embedding")) return false;
+  // Reserve the `openai/` prefix exclusively for direct OpenAI passthrough so
+  // Copilot catalog entries never collide with passthrough routing.
+  if (id.startsWith("openai/")) return false;
   // Grok's Copilot /responses backend rejects Codex App's tool/namespace payloads
   // and is not accessible via /chat/completions, so exclude it from Codex.
   if (id.includes("grok")) return false;
@@ -175,8 +216,14 @@ export function isSupportedCodexModel(modelOrId: string | CopilotModelEntry): bo
 
     const endpoints = modelOrId.supported_endpoints;
     if (Array.isArray(endpoints) && endpoints.length > 0) {
-      return endpoints.includes("/responses") || endpoints.includes("/chat/completions");
+      if (!endpoints.includes("/responses") && !endpoints.includes("/chat/completions")) {
+        return false;
+      }
     }
+  }
+
+  if (!options?.includeLegacy && isLegacyCodexModel(modelOrId)) {
+    return false;
   }
 
   return true;
