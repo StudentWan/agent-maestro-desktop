@@ -119,6 +119,88 @@ describe("convertResponsesToOpenAI", () => {
     });
   });
 
+  it("flattens root-level anyOf/oneOf object unions for Gemini (e.g. Codex Desktop create_attachment and transfer_voice_call)", () => {
+    const createAttachmentParams = {
+      type: "object",
+      anyOf: [
+        {
+          type: "object",
+          properties: {
+            attachment_type: { type: "string", const: "worktree" },
+            path: { type: "string", minLength: 1 },
+          },
+          required: ["attachment_type", "path"],
+          additionalProperties: false,
+        },
+        {
+          type: "object",
+          properties: {
+            attachment_type: { type: "string", const: "pull_request" },
+            url: { type: "string", minLength: 1 },
+          },
+          required: ["attachment_type", "url"],
+          additionalProperties: false,
+        },
+      ],
+    };
+    const transferVoiceParams = {
+      anyOf: [
+        {
+          type: "object",
+          properties: {
+            threadId: { type: "string", minLength: 1 },
+            context: { type: "string" },
+          },
+          required: ["threadId"],
+        },
+        {
+          type: "object",
+          properties: {
+            return: { type: "boolean", const: true },
+            context: { type: "string" },
+          },
+          required: ["return"],
+        },
+      ],
+    };
+
+    const gemini = convertResponsesToOpenAI({
+      model: "gemini-4-neon",
+      input: "test",
+      tools: [
+        { type: "function", name: "create_attachment", parameters: createAttachmentParams },
+        { type: "function", name: "transfer_voice_call", parameters: transferVoiceParams },
+      ],
+    });
+
+    expect(gemini.tools?.[0].function.parameters).toEqual({
+      type: "object",
+      properties: {
+        attachment_type: { type: "string", enum: ["worktree", "pull_request"] },
+        path: { type: "string", minLength: 1 },
+        url: { type: "string", minLength: 1 },
+      },
+      required: ["attachment_type"],
+    });
+    expect(gemini.tools?.[1].function.parameters).toEqual({
+      type: "object",
+      properties: {
+        threadId: { type: "string", minLength: 1 },
+        context: { type: "string" },
+        return: { type: "boolean", const: true },
+      },
+    });
+
+    const nonGemini = convertResponsesToOpenAI({
+      model: "grok-4.7",
+      input: "test",
+      tools: [
+        { type: "function", name: "create_attachment", parameters: createAttachmentParams },
+      ],
+    });
+    expect(nonGemini.tools?.[0].function.parameters).toEqual(createAttachmentParams);
+  });
+
   it("keeps Gemini unions unchanged when a branch admits null or parent properties constrain the union", () => {
     const objectBranch = { type: "object", properties: { name: { type: "string" } } };
     const parameters = {
