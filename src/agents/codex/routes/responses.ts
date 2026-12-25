@@ -95,6 +95,8 @@ function isReasoningEffortRejectedError(error: unknown): boolean {
   return text.includes("reasoning_effort");
 }
 
+const GEMINI_MODEL_RE = /^(google\/)?gemini-/i;
+
 function buildChatFallbackAttempts(
   baseRequest: CopilotCompletionRequest,
   modelId: string,
@@ -102,21 +104,25 @@ function buildChatFallbackAttempts(
   const attempts: CopilotCompletionRequest[] = [baseRequest];
   const supportedEfforts = getSupportedReasoningEfforts(modelId);
   const canUseLowEffort = Boolean(supportedEfforts?.includes("low"));
+  const isGemini = GEMINI_MODEL_RE.test(modelId);
 
-  if (
-    canUseLowEffort &&
-    baseRequest.reasoning_effort !== "low"
-  ) {
+  if (canUseLowEffort && baseRequest.reasoning_effort !== "low") {
     attempts.push({ ...baseRequest, reasoning_effort: "low" });
-  } else if (baseRequest.reasoning_effort !== undefined) {
-    // When "low" is unavailable or already used, retry once without
-    // reasoning_effort before falling back to tool_choice="required" so
-    // text-only answer turns get a clean non-forced retry.
+  }
+
+  if (baseRequest.reasoning_effort !== undefined) {
+    // Retry once without reasoning_effort (keeping tool_choice unchanged) so
+    // text-only summary/answer turns can recover without forcing a tool call.
     const { reasoning_effort: _, ...withoutEffort } = baseRequest;
     attempts.push(withoutEffort);
   }
 
+  // Never force tool_choice="required" for Gemini models: on final text-only
+  // summary turns (after tools have already finished), forcing a tool call
+  // sends Gemini into a runaway reasoning loop that burns the full 65k output
+  // token budget until finish_reason="length" or SSE idle timeout.
   if (
+    !isGemini &&
     Array.isArray(baseRequest.tools) &&
     baseRequest.tools.length > 0 &&
     (baseRequest.tool_choice === undefined || baseRequest.tool_choice === "auto")
@@ -126,6 +132,11 @@ function buildChatFallbackAttempts(
       ...(canUseLowEffort ? { reasoning_effort: "low" } : {}),
       tool_choice: "required",
     });
+  } else if (attempts.length === 1) {
+    // Ensure we still have one clean retry for models without reasoning_effort
+    // (or Gemini requests where no reasoning_effort was set) without mutating
+    // tool_choice.
+    attempts.push({ ...baseRequest });
   }
 
   return attempts;

@@ -597,7 +597,7 @@ describe("codex responses route", () => {
     expect(chatCompletionStream.mock.calls[1]).toEqual(chatCompletionStream.mock.calls[0]);
   });
 
-  it("retries streaming ChatCompletions with tool_choice=required when first attempt emits an empty completion", async () => {
+  it("retries streaming ChatCompletions without forcing tool_choice=required for Gemini when first attempt emits an empty completion", async () => {
     const emptyStream = new Response(
       new TextEncoder().encode(
         'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n' +
@@ -637,7 +637,7 @@ describe("codex responses route", () => {
     const text = await res.text();
     expect(res.status).toBe(200);
     expect(chatCompletionStream).toHaveBeenCalledTimes(2);
-    expect(chatCompletionStream.mock.calls[1][0].tool_choice).toBe("required");
+    expect(chatCompletionStream.mock.calls[1][0].tool_choice).toBeUndefined();
     expect(text).toContain("event: response.completed");
     expect(text).toContain("exec_command");
     expect(text).not.toContain("event: response.failed");
@@ -956,7 +956,7 @@ describe("codex responses route", () => {
       .map((line) => JSON.parse(line.slice(6)));
 
     expect(chatCompletionStream).toHaveBeenCalledTimes(2);
-    expect(chatCompletionStream.mock.calls[1][0].tool_choice).toBe("required");
+    expect(chatCompletionStream.mock.calls[1][0].tool_choice).toBeUndefined();
     expect(events.filter((e) => e.type === "response.created")).toHaveLength(1);
     expect(events.filter((e) => e.type === "response.failed")).toHaveLength(0);
     expect(events.filter((e) => e.type === "response.completed")).toHaveLength(1);
@@ -1710,6 +1710,141 @@ describe("codex responses route", () => {
     } finally {
       resetCodexModelRoutingCache();
     }
+  });
+  it("never forces tool_choice=required on Gemini fallback attempts (downgrades to low, then strips reasoning_effort)", async () => {
+    const { fetchAvailableCodexModels, resetCodexModelRoutingCache } = await import("../models");
+    resetCodexModelRoutingCache();
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: () =>
+          Promise.resolve(
+            JSON.stringify({
+              data: [
+                {
+                  id: "gemini-4-neon",
+                  name: "Gemini 4 Neon",
+                  supported_endpoints: ["/chat/completions"],
+                  capabilities: { type: "chat", supports: { reasoning_effort: ["low", "medium", "high"] } },
+                },
+              ],
+            }),
+          ),
+      }),
+    );
+    await fetchAvailableCodexModels({
+      getTokenBundle: vi.fn().mockResolvedValue({
+        token: "jwt",
+        expiresAt: Math.floor(Date.now() / 1000) + 1800,
+        baseUrl: "https://api.individual.githubcopilot.com",
+      }),
+    } as never);
+    vi.stubGlobal("fetch", origFetch);
+
+    try {
+      const makeErrorReasoningStream = (thought: string) =>
+        new Response(
+          new TextEncoder().encode(
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_text: thought }, finish_reason: null }] })}\n\n` +
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "error" }] })}\n\n` +
+              "data: [DONE]\n\n",
+          ),
+        );
+      const recoveredTextStream = new Response(
+        new TextEncoder().encode(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "All commands completed." }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+            "data: [DONE]\n\n",
+        ),
+      );
+
+      const chatCompletionStream = vi
+        .fn()
+        .mockResolvedValueOnce(makeErrorReasoningStream("attempt 1"))
+        .mockResolvedValueOnce(makeErrorReasoningStream("attempt 2"))
+        .mockResolvedValueOnce(recoveredTextStream);
+
+      const app = new Hono();
+      registerResponsesRoute(app, () => ({
+        responses: makeClient({}),
+        chat: { chatCompletion: vi.fn(), chatCompletionStream },
+        showGeminiReasoning: true,
+      }));
+
+      const res = await app.request("/codex/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          input: "summarize the completed deployment",
+          stream: true,
+          reasoning: { effort: "medium" },
+          tools: [{ type: "function", name: "exec_command" }],
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(chatCompletionStream).toHaveBeenCalledTimes(3);
+      expect(chatCompletionStream.mock.calls[0][0].reasoning_effort).toBe("medium");
+      expect(chatCompletionStream.mock.calls[1][0].reasoning_effort).toBe("low");
+      expect(chatCompletionStream.mock.calls[2][0]).not.toHaveProperty("reasoning_effort");
+      for (const call of chatCompletionStream.mock.calls) {
+        expect(call[0].tool_choice).toBeUndefined();
+      }
+      expect(text).toContain("event: response.completed");
+      expect(text).toContain("All commands completed.");
+      expect(text).not.toContain("event: response.failed");
+    } finally {
+      resetCodexModelRoutingCache();
+    }
+  });
+
+  it("retains tool_choice=required fallback for non-Gemini ChatCompletions models", async () => {
+    const emptyStream = new Response(
+      new TextEncoder().encode(
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n' +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+    const workingStream = new Response(
+      new TextEncoder().encode(
+        'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_g1","type":"function","function":{"name":"exec_command","arguments":"{\\"cmd\\":\\"ls\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+
+    const chatCompletionStream = vi
+      .fn()
+      .mockResolvedValueOnce(emptyStream)
+      .mockResolvedValueOnce(workingStream);
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "grok-4.7",
+        input: "check permissions",
+        stream: true,
+        tools: [{ type: "function", name: "exec_command" }],
+      }),
+    });
+
+    const text = await res.text();
+    expect(res.status).toBe(200);
+    expect(chatCompletionStream).toHaveBeenCalledTimes(2);
+    expect(chatCompletionStream.mock.calls[1][0].tool_choice).toBe("required");
+    expect(text).toContain("event: response.completed");
   });
 
   it("routes openai/* models to the OpenAI passthrough client (streaming and non-streaming), preserves response headers, and gates behind toggle", async () => {
