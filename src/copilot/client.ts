@@ -7,6 +7,18 @@ import type { CopilotCompletionRequest, CopilotCompletionResponse, CopilotToken 
 import { TokenManager } from "./token-manager";
 import { CopilotUpstreamError, truncateUpstreamBody } from "./upstream-error";
 
+function hasVisionContent(request: CopilotCompletionRequest): boolean {
+  for (const msg of request.messages) {
+    if (!Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      if (part && part.type === "image_url") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 async function resolveChatTarget(
   tokenManager: TokenManager,
 ): Promise<{ token: string; url: string }> {
@@ -53,7 +65,10 @@ export class CopilotClient {
    */
   async chatCompletion(request: CopilotCompletionRequest): Promise<CopilotCompletionResponse> {
     const { token, url } = await resolveChatTarget(this.tokenManager);
-    const headers = buildCopilotHeaders(token);
+    const headers = {
+      ...buildCopilotHeaders(token),
+      ...(hasVisionContent(request) ? { "Copilot-Vision-Request": "true" } : {}),
+    };
 
     const response = await fetch(url, {
       method: "POST",
@@ -78,7 +93,10 @@ export class CopilotClient {
    */
   async chatCompletionStream(request: CopilotCompletionRequest): Promise<Response> {
     const { token, url } = await resolveChatTarget(this.tokenManager);
-    const headers = buildCopilotStreamHeaders(token);
+    const headers = {
+      ...buildCopilotStreamHeaders(token),
+      ...(hasVisionContent(request) ? { "Copilot-Vision-Request": "true" } : {}),
+    };
 
     const response = await fetch(url, {
       method: "POST",

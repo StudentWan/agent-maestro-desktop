@@ -26,9 +26,19 @@ export interface CopilotCompletionRequest {
   tool_choice?: string | { type: string; function?: { name: string } };
 }
 
+export type CopilotContentPart =
+  | { type: "text"; text: string }
+  | {
+      type: "image_url";
+      image_url: {
+        url: string;
+        detail?: "low" | "high" | "auto";
+      };
+    };
+
 export interface CopilotMessage {
   role: "system" | "user" | "assistant" | "tool";
-  content: string | null;
+  content: string | CopilotContentPart[] | null;
   name?: string;
   tool_calls?: CopilotToolCall[];
   tool_call_id?: string;
@@ -65,10 +75,18 @@ export interface CopilotCompletionResponse {
   };
 }
 
+export interface CopilotResponseMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null;
+  name?: string;
+  tool_calls?: CopilotToolCall[];
+  tool_call_id?: string;
+}
+
 export interface CopilotChoice {
   index: number;
-  message?: CopilotMessage;
-  delta?: Partial<CopilotMessage>;
+  message?: CopilotResponseMessage;
+  delta?: Partial<CopilotResponseMessage>;
   finish_reason: string | null;
 }
 
