@@ -1,11 +1,15 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { stream } from "hono/streaming";
+import { createParser } from "eventsource-parser";
 import type { CopilotClient } from "../../../copilot/client";
 import type { CopilotResponsesClient } from "../responses-client";
 import { createResponsesItemIdNormalizer } from "../responses-stream";
 import { CopilotUpstreamError } from "../../../copilot/upstream-error";
-import { convertResponsesToOpenAIWithMapping } from "../converter/responses-to-openai";
+import {
+  IncompatibleEncryptedCompactionError,
+  convertResponsesToOpenAIWithMapping,
+} from "../converter/responses-to-openai";
 import { convertOpenAIToResponses } from "../converter/openai-to-responses";
 import {
   buildResponsesFailureSSEFromState,
@@ -15,16 +19,27 @@ import {
 } from "../converter/stream-transformer";
 import {
   getSupportedReasoningEfforts,
+  isLegacyCodexModel,
   markModelRequiresChatCompletions,
   prefersResponsesEndpoint,
   resolveCodexReasoningEffort,
 } from "../models";
+import {
+  OpenAIPassthroughError,
+  extractSafePassthroughHeaders,
+  isOpenAIPassthroughModel,
+  stripOpenAIModelPrefix,
+  type OpenAIPassthroughClient,
+} from "../openai-passthrough";
 import type { ResponsesRequest } from "../converter/types";
 import type { CopilotCompletionRequest } from "../../../copilot/types";
 
 export interface CodexResponsesServices {
   responses: Pick<CopilotResponsesClient, "createResponse" | "createResponseStream">;
   chat?: Pick<CopilotClient, "chatCompletion" | "chatCompletionStream">;
+  openai?: Pick<OpenAIPassthroughClient, "createResponse" | "createResponseStream">;
+  isOpenAIPassthroughEnabled?: () => boolean;
+  allowLegacyModels?: () => boolean;
   showGeminiReasoning?: boolean;
 }
 
@@ -533,6 +548,308 @@ export function registerResponsesRoute(
       return c.json(responseJson);
     };
 
+    const handleViaOpenAIPassthrough = async () => {
+      const enabled = services.isOpenAIPassthroughEnabled
+        ? services.isOpenAIPassthroughEnabled()
+        : Boolean(services.openai);
+      if (!enabled || !services.openai) {
+        const message =
+          "OpenAI passthrough is disabled. Enable 'Route openai/* models directly to OpenAI / ChatGPT' in Agent Maestro Settings.";
+        c.set("loggedError", message);
+        return c.json(
+          {
+            error: {
+              type: "permission_error",
+              code: "openai_passthrough_disabled",
+              message,
+            },
+          },
+          403,
+        );
+      }
+
+      const abortController = new AbortController();
+      const reqSignal = c.req.raw.signal;
+      const onRequestAbort = () => abortController.abort();
+      if (reqSignal) {
+        if (reqSignal.aborted) {
+          abortController.abort();
+        } else {
+          reqSignal.addEventListener("abort", onRequestAbort, { once: true });
+        }
+      }
+
+      try {
+        if (isStream) {
+          const upstream = await services.openai.createResponseStream(
+            requestBody,
+            c.req.raw.headers,
+            { signal: abortController.signal },
+          );
+
+          if (!upstream.body) {
+            const message = "No response body from OpenAI Responses API";
+            c.set("loggedError", message);
+            return c.json(
+              {
+                error: {
+                  type: "api_error",
+                  code: "upstream_empty_body",
+                  message,
+                },
+              },
+              502,
+            );
+          }
+
+          const inputEstimate = Math.ceil(JSON.stringify(requestBody).length / 6);
+          c.set("loggedInputTokens", inputEstimate);
+
+          const safeRespHeaders = extractSafePassthroughHeaders(upstream.headers);
+          for (const [k, v] of Object.entries(safeRespHeaders)) {
+            c.header(k, v);
+          }
+
+          const reader = upstream.body.getReader();
+          const updateRequestLog = c.get("updateRequestLog");
+
+          return stream(c, async (s) => {
+            c.header("Content-Type", "text/event-stream");
+            c.header("Cache-Control", "no-cache");
+            c.header("Connection", "keep-alive");
+
+            s.onAbort(() => {
+              abortController.abort();
+            });
+
+            let finalInputTokens: number | undefined;
+            let finalOutputTokens: number | undefined;
+            let finalStreamError: string | undefined;
+            let maxSequenceNumber = -1;
+            let lastResponseId: string | undefined;
+            let wroteAnyBytes = false;
+            let recentTail = "";
+
+            const decoder = new TextDecoder();
+            const sseParser = createParser({
+              onEvent(event) {
+                const payload = event.data.trim();
+                if (!payload || payload === "[DONE]") return;
+                try {
+                  const parsed = JSON.parse(payload) as {
+                    type?: string;
+                    sequence_number?: unknown;
+                    response?: {
+                      id?: unknown;
+                      usage?: { input_tokens?: unknown; output_tokens?: unknown };
+                      error?: { message?: unknown };
+                    };
+                    error?: { message?: unknown };
+                    message?: unknown;
+                  };
+                  if (
+                    typeof parsed.sequence_number === "number" &&
+                    parsed.sequence_number > maxSequenceNumber
+                  ) {
+                    maxSequenceNumber = parsed.sequence_number;
+                  }
+                  if (typeof parsed.response?.id === "string" && parsed.response.id.length > 0) {
+                    lastResponseId = parsed.response.id;
+                  }
+                  if (
+                    parsed.type === "response.completed" ||
+                    parsed.type === "response.incomplete"
+                  ) {
+                    const usage = parsed.response?.usage;
+                    if (typeof usage?.input_tokens === "number") {
+                      finalInputTokens = usage.input_tokens;
+                    }
+                    if (typeof usage?.output_tokens === "number") {
+                      finalOutputTokens = usage.output_tokens;
+                    }
+                  } else if (parsed.type === "response.failed") {
+                    const msg = parsed.response?.error?.message ?? parsed.message;
+                    if (typeof msg === "string" && msg.trim().length > 0) {
+                      finalStreamError = msg.trim().slice(0, 300);
+                    }
+                  } else if (parsed.type === "error") {
+                    const msg = parsed.error?.message ?? parsed.message;
+                    if (typeof msg === "string" && msg.trim().length > 0) {
+                      finalStreamError = msg.trim().slice(0, 300);
+                    }
+                  }
+                } catch {
+                  // Ignore non-JSON events
+                }
+              },
+            });
+
+            let streamDone = false;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                  streamDone = true;
+                  break;
+                }
+                if (value && value.byteLength > 0) {
+                  wroteAnyBytes = true;
+                  const textChunk = decoder.decode(value, { stream: true });
+                  if (textChunk.length > 0) {
+                    recentTail = (recentTail + textChunk).slice(-4);
+                  }
+                  sseParser.feed(textChunk);
+                  await s.write(value);
+                }
+              }
+              sseParser.feed(decoder.decode());
+            } catch (error) {
+              if (!abortController.signal.aborted) {
+                const safeMsg = "OpenAI upstream stream interrupted before completion";
+                console.error(
+                  `[Codex OpenAI Passthrough] Stream read error (model=${originalModel}):`,
+                  error instanceof Error ? error.name : "unknown_error",
+                );
+                finalStreamError = safeMsg;
+                const failed = {
+                  type: "response.failed",
+                  sequence_number: maxSequenceNumber + 1,
+                  response: {
+                    id: lastResponseId ?? `resp_${Date.now()}`,
+                    object: "response",
+                    created_at: Math.floor(Date.now() / 1000),
+                    status: "failed",
+                    model: originalModel,
+                    output: [],
+                    error: { code: "upstream_stream_interrupted", message: safeMsg },
+                  },
+                };
+                const endedWithEventBoundary = recentTail.endsWith("\n\n") || recentTail.endsWith("\r\n\r\n");
+                const leadingSeparator = wroteAnyBytes && !endedWithEventBoundary ? "\n\n" : "";
+                await s
+                  .write(`${leadingSeparator}event: response.failed\ndata: ${JSON.stringify(failed)}\n\n`)
+                  .catch(() => {});
+              }
+            } finally {
+              reqSignal?.removeEventListener("abort", onRequestAbort);
+              if (!streamDone) {
+                await reader.cancel().catch(() => {});
+              }
+              reader.releaseLock();
+              if (
+                updateRequestLog &&
+                (finalInputTokens !== undefined ||
+                  finalOutputTokens !== undefined ||
+                  finalStreamError !== undefined)
+              ) {
+                updateRequestLog({
+                  ...(finalInputTokens !== undefined ? { inputTokens: finalInputTokens } : {}),
+                  ...(finalOutputTokens !== undefined ? { outputTokens: finalOutputTokens } : {}),
+                  ...(finalStreamError !== undefined ? { error: finalStreamError } : {}),
+                });
+              }
+            }
+          });
+        }
+
+        const responseJson = (await services.openai.createResponse(
+          requestBody,
+          c.req.raw.headers,
+          { signal: abortController.signal },
+        )) as {
+          usage?: { input_tokens?: number; output_tokens?: number };
+        };
+        reqSignal?.removeEventListener("abort", onRequestAbort);
+        if (responseJson.usage) {
+          if (typeof responseJson.usage.input_tokens === "number") {
+            c.set("loggedInputTokens", responseJson.usage.input_tokens);
+          }
+          if (typeof responseJson.usage.output_tokens === "number") {
+            c.set("loggedOutputTokens", responseJson.usage.output_tokens);
+          }
+        }
+        return c.json(responseJson);
+      } catch (error) {
+        reqSignal?.removeEventListener("abort", onRequestAbort);
+        if (error instanceof OpenAIPassthroughError) {
+          for (const [k, v] of Object.entries(error.responseHeaders)) {
+            c.header(k, v);
+          }
+          c.set("loggedError", error.safeMessage);
+          c.set("loggedUpstreamError", {
+            status: error.status,
+            body: JSON.stringify({
+              error: {
+                type: error.errorType,
+                code: error.errorCode,
+                message: error.safeMessage,
+              },
+            }),
+          });
+          console.error(
+            `[Codex OpenAI Passthrough] Upstream error (model=${originalModel}, status=${error.status}, code=${error.errorCode}):`,
+            error.safeMessage,
+          );
+          return c.json(
+            {
+              error: {
+                type: error.errorType,
+                code: error.errorCode,
+                message: error.safeMessage,
+              },
+            },
+            error.status as 400 | 401 | 403 | 429 | 500 | 502 | 503,
+          );
+        }
+
+        const safeMsg =
+          error instanceof Error && error.name === "AbortError"
+            ? "Request aborted"
+            : "OpenAI upstream request failed";
+        c.set("loggedError", safeMsg);
+        console.error(
+          `[Codex OpenAI Passthrough] Transport error (model=${originalModel}):`,
+          error instanceof Error ? error.name : "unknown_error",
+        );
+        return c.json(
+          {
+            error: {
+              type: "api_error",
+              code: "upstream_request_failed",
+              message: safeMsg,
+            },
+          },
+          502,
+        );
+      }
+    };
+
+    const legacyAllowed = services.allowLegacyModels
+      ? services.allowLegacyModels()
+      : false;
+    if (
+      !legacyAllowed &&
+      typeof originalModel === "string" &&
+      isLegacyCodexModel(stripOpenAIModelPrefix(originalModel))
+    ) {
+      const message = `Legacy model "${originalModel}" is disabled. Switch to a newer model, or enable "Show legacy Codex models" in Agent Maestro Settings.`;
+      c.set("loggedError", message);
+      return c.json(
+        {
+          error: {
+            type: "invalid_request_error",
+            code: "legacy_model_disabled",
+            message,
+          },
+        },
+        400,
+      );
+    }
+
+    if (isOpenAIPassthroughModel(originalModel)) {
+      return await handleViaOpenAIPassthrough();
+    }
+
     try {
       const useNativeResponses =
         !services.chat || prefersResponsesEndpoint(originalModel);
@@ -554,6 +871,20 @@ export function registerResponsesRoute(
 
       return await handleViaChatCompletions();
     } catch (error) {
+      if (error instanceof IncompatibleEncryptedCompactionError) {
+        c.set("loggedError", error.message);
+        return c.json(
+          {
+            error: {
+              type: "invalid_request_error",
+              code: error.code,
+              message: error.message,
+            },
+          },
+          400,
+        );
+      }
+
       const message = error instanceof Error ? error.message : String(error);
       console.error(
         `[Codex Responses Route] Error (model=${originalModel}, ${summarizeRequestShape(requestBody)}):`,

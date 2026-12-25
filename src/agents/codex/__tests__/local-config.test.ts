@@ -448,4 +448,175 @@ model_provider = "aoai-1"
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("merges OpenAI passthrough catalog entries with openai/ prefix and prefer_websockets=false", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "codex-openai-catalog-test-"));
+    try {
+      const catalogPath = path.join(tmpDir, "agent-maestro-models.json");
+      const configPath = path.join(tmpDir, "config.toml");
+
+      await syncCodexModelCatalog(
+        [{ id: "gemini-4-neon", name: "Gemini 4 Neon", contextWindow: 982833 }],
+        {
+          configPath,
+          catalogPath,
+          openaiCatalogEntries: [
+            {
+              slug: "gpt-6.3-astra",
+              display_name: "GPT-6.3-Astra",
+              description: "Our most capable model.",
+              visibility: "list",
+              prefer_websockets: true,
+              context_window: 272000,
+              max_context_window: 872000,
+              default_reasoning_level: "low",
+              supported_reasoning_levels: [
+                { effort: "low", description: "Low" },
+                { effort: "max", description: "Max" },
+              ],
+            },
+          ],
+        },
+      );
+
+      const writtenCatalog = JSON.parse(readFileSync(catalogPath, "utf-8"));
+      expect(writtenCatalog.models).toHaveLength(2);
+      expect(writtenCatalog.models.map((m: { slug: string }) => m.slug)).toEqual([
+        "gemini-4-neon",
+        "openai/gpt-6.3-astra",
+      ]);
+      const openaiEntry = writtenCatalog.models[1];
+      expectValidCatalogEntry(openaiEntry);
+      expect(openaiEntry.display_name).toBe("GPT-6.3-Astra (OpenAI)");
+      expect(openaiEntry.prefer_websockets).toBe(false);
+      expect(openaiEntry.context_window).toBe(272000);
+      expect(openaiEntry.max_context_window).toBe(872000);
+      expect(openaiEntry.supported_reasoning_levels).toEqual([
+        { effort: "low", description: "Low" },
+        { effort: "max", description: "Max" },
+      ]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("omits stale comp_hash on synthetic Copilot entries while preserving authentic comp_hash on OpenAI entries", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "codex-comphash-test-"));
+    try {
+      const catalogPath = path.join(tmpDir, "agent-maestro-models.json");
+      const configPath = path.join(tmpDir, "config.toml");
+
+      writeFileSync(
+        catalogPath,
+        JSON.stringify({
+          models: [
+            { slug: "gemini-4-neon", visibility: "list", comp_hash: "2911" },
+            { slug: "gpt-6.1-sol", visibility: "list", comp_hash: "3000" },
+          ],
+        }),
+      );
+
+      await syncCodexModelCatalog(
+        [
+          { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { id: "gpt-6.2-sol", name: "GPT-6.2-Sol" },
+        ],
+        {
+          configPath,
+          catalogPath,
+          openaiCatalogEntries: [
+            {
+              slug: "gpt-6.3-astra",
+              display_name: "GPT-6.3-Astra",
+              visibility: "list",
+              comp_hash: "3000",
+            },
+            {
+              slug: "gpt-5.6-luna",
+              display_name: "GPT-5.6-Luna",
+              visibility: "list",
+              comp_hash: "2911",
+            },
+          ],
+        },
+      );
+
+      const writtenCatalog = JSON.parse(readFileSync(catalogPath, "utf-8")) as {
+        models: Array<{ slug: string; comp_hash?: string }>;
+      };
+      // Synthetic Copilot entries omit comp_hash (None in Codex -> skips CompHashChanged),
+      // while official OpenAI entries preserve their authentic comp_hash unchanged.
+      expect(writtenCatalog.models.map((m) => [m.slug, m.comp_hash])).toEqual([
+        ["gemini-4-neon", undefined],
+        ["gpt-6.2-sol", undefined],
+        ["openai/gpt-6.3-astra", "3000"],
+        ["openai/gpt-5.6-luna", "2911"],
+      ]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("forces prefer_websockets=false and use_responses_lite=false on synthetic Copilot entries even when inherited from old seeds", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "codex-copilot-flags-test-"));
+    try {
+      const catalogPath = path.join(tmpDir, "agent-maestro-models.json");
+      const configPath = path.join(tmpDir, "config.toml");
+
+      writeFileSync(
+        catalogPath,
+        JSON.stringify({
+          models: [
+            {
+              slug: "gpt-6.1-sol",
+              visibility: "list",
+              prefer_websockets: true,
+              use_responses_lite: true,
+            },
+          ],
+        }),
+      );
+
+      await syncCodexModelCatalog(
+        [
+          { id: "gpt-6.1-sol", name: "GPT-6.1-Sol" },
+          { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+        ],
+        {
+          configPath,
+          catalogPath,
+          openaiCatalogEntries: [
+            {
+              slug: "gpt-6.3-astra",
+              display_name: "GPT-6.3-Astra",
+              visibility: "list",
+              prefer_websockets: true,
+              use_responses_lite: true,
+            },
+          ],
+        },
+      );
+
+      const writtenCatalog = JSON.parse(readFileSync(catalogPath, "utf-8")) as {
+        models: Array<{
+          slug: string;
+          prefer_websockets?: boolean;
+          use_responses_lite?: boolean;
+        }>;
+      };
+      expect(
+        writtenCatalog.models.map((m) => [
+          m.slug,
+          m.prefer_websockets,
+          m.use_responses_lite,
+        ]),
+      ).toEqual([
+        ["gpt-6.1-sol", false, false],
+        ["gemini-4-neon", false, false],
+        ["openai/gpt-6.3-astra", false, true],
+      ]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

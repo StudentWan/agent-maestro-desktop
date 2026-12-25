@@ -44,7 +44,16 @@ export default function App() {
       // Token refresh still happens in background, no UI update needed
     });
     const unsubLog = api.onRequestLog((log) => {
-      setLogs((prev) => [log as RequestLogEntry, ...prev].slice(0, MAX_LOGS));
+      const incoming = log as RequestLogEntry;
+      setLogs((prev) => {
+        const idx = prev.findIndex((item) => item.id === incoming.id);
+        if (idx !== -1) {
+          const next = prev.slice();
+          next[idx] = incoming;
+          return next;
+        }
+        return [incoming, ...prev].slice(0, MAX_LOGS);
+      });
     });
 
     return () => {

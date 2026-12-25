@@ -1,6 +1,15 @@
 import { Hono } from "hono";
 import type { TokenManager } from "../../../copilot/token-manager";
 import { fetchAvailableCodexModels } from "../models";
+import {
+  mergeCodexAndOpenAIModels,
+  type OpenAICatalogRawEntry,
+} from "../openai-passthrough";
+
+export interface CodexModelsRouteOptions {
+  getAdditionalOpenAIEntries?: () => Promise<OpenAICatalogRawEntry[]>;
+  getIncludeLegacyModels?: () => boolean;
+}
 
 /**
  * GET /codex/v1/models — list models Codex CLI may select.
@@ -17,6 +26,7 @@ import { fetchAvailableCodexModels } from "../models";
 export function registerCodexModelsRoute(
   app: Hono,
   getTokenManager: () => TokenManager | null,
+  options?: CodexModelsRouteOptions,
 ): void {
   app.get("/codex/v1/models", async (c) => {
     const tokenManager = getTokenManager();
@@ -35,7 +45,14 @@ export function registerCodexModelsRoute(
     }
 
     try {
-      const models = await fetchAvailableCodexModels(tokenManager);
+      const includeLegacy = options?.getIncludeLegacyModels?.() ?? false;
+      const copilotModels = await fetchAvailableCodexModels(tokenManager, {
+        includeLegacy,
+      });
+      const openaiEntries = options?.getAdditionalOpenAIEntries
+        ? await options.getAdditionalOpenAIEntries().catch(() => [])
+        : [];
+      const models = mergeCodexAndOpenAIModels(copilotModels, openaiEntries);
       const created = Math.floor(Date.now() / 1000);
       return c.json({
         object: "list",

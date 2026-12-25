@@ -35,6 +35,7 @@
  */
 import { ATOMIC_DUMP_HELPER } from "../../codespace/atomic-dump";
 import type { AgentWriteModelOptions } from "../types";
+import { isOpenAIPassthroughModel } from "./openai-passthrough";
 
 const PROVIDER_NAME = "agent-maestro";
 const PROVIDER_DISPLAY = "Agent Maestro Desktop";
@@ -423,11 +424,14 @@ export function buildWriteCodexConfigScript(
   model: string,
   options?: AgentWriteModelOptions,
 ): string {
-  const safeModel = safeModelLiteral(model);
+  // Local `openai/*` passthrough selections are host-local and must not be
+  // stamped into remote Codespaces (remote containers should not silently
+  // depend on the host`s ~/.codex/auth.json).
+  const safeModel = isOpenAIPassthroughModel(model) ? "" : safeModelLiteral(model);
   // The `model` line is omitted when the caller passes an empty string
   // — same convention as the local writer.
   const setModelLine = safeModel ? `data['model'] = '${safeModel}'` : "";
-  const ctxLiteral = safeContextWindowLiteral(options?.contextWindow);
+  const ctxLiteral = safeModel ? safeContextWindowLiteral(options?.contextWindow) : null;
   const setCtxLine = ctxLiteral
     ? `data['model_context_window'] = ${ctxLiteral}`
     : "";
@@ -469,6 +473,9 @@ export function buildUpdateCodexModelScript(
   model: string,
   options?: AgentWriteModelOptions,
 ): string {
+  if (isOpenAIPassthroughModel(model)) {
+    return ":";
+  }
   const safeModel = safeModelLiteral(model);
   const ctxLiteral = safeContextWindowLiteral(options?.contextWindow);
   const setCtxLine = ctxLiteral

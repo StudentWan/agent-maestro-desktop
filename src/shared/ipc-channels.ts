@@ -28,6 +28,10 @@ export type IpcChannels =
   | "settings:set-show-codex-gemini-reasoning"
   | "settings:get-codex-requires-openai-auth"
   | "settings:set-codex-requires-openai-auth"
+  | "settings:get-codex-openai-passthrough"
+  | "settings:set-codex-openai-passthrough"
+  | "settings:get-codex-show-legacy-models"
+  | "settings:set-codex-show-legacy-models"
   // ---- Codespace ----
   | "codespace:check-gh-cli"
   | "codespace:list"

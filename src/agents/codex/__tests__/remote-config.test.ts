@@ -104,4 +104,18 @@ describe("Codex remote-config script generators", () => {
     expect(script).toContain("data['model_context_window'] = 922000");
     expect(script).not.toContain("922000.7");
   });
+
+  it("keeps local-only openai/* passthrough models out of remote Codespace config scripts", () => {
+    const writeScript = buildWriteCodexConfigScript(23337, "openai/gpt-6.3-astra", {
+      contextWindow: 272000,
+    });
+    expect(writeScript).not.toContain("data['model'] =");
+    expect(writeScript).not.toContain("data['model_context_window']");
+    expect(writeScript).toContain("agent-maestro");
+
+    const updateScript = buildUpdateCodexModelScript("openai/gpt-6.3-astra", {
+      contextWindow: 272000,
+    });
+    expect(updateScript).toBe(":");
+  });
 });

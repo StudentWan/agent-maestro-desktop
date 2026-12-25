@@ -23,6 +23,10 @@ import {
   setShowCodexGeminiReasoning,
   getCodexRequiresOpenaiAuth,
   setCodexRequiresOpenaiAuth,
+  getCodexOpenaiPassthrough,
+  setCodexOpenaiPassthrough,
+  getCodexShowLegacyModels,
+  setCodexShowLegacyModels,
   getSelectedModel,
   setSelectedModel,
   getAllSelectedModels,
@@ -838,6 +842,52 @@ export function registerIpcHandlers(): void {
           setCodexRequiresOpenaiAuth(previous);
           throw error;
         }
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "settings:get-codex-openai-passthrough" satisfies IpcChannels,
+    () => getCodexOpenaiPassthrough(),
+  );
+  ipcMain.handle(
+    "settings:set-codex-openai-passthrough" satisfies IpcChannels,
+    async (_event, enabled: unknown) => {
+      if (typeof enabled !== "boolean") {
+        throw new TypeError("Codex OpenAI passthrough preference must be a boolean");
+      }
+      setCodexOpenaiPassthrough(enabled);
+      if (tokenManager !== null) {
+        // Best-effort guarded refresh before resolving so the updated catalog is
+        // already synced on disk when the renderer reloads its model selector.
+        await codexPlugin.fetchModels(tokenManager).catch((error) => {
+          console.warn(
+            "[IPC] Failed to refresh Codex model catalog after toggling OpenAI passthrough:",
+            error instanceof Error ? error.message : String(error),
+          );
+        });
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "settings:get-codex-show-legacy-models" satisfies IpcChannels,
+    () => getCodexShowLegacyModels(),
+  );
+  ipcMain.handle(
+    "settings:set-codex-show-legacy-models" satisfies IpcChannels,
+    async (_event, enabled: unknown) => {
+      if (typeof enabled !== "boolean") {
+        throw new TypeError("Codex legacy models visibility preference must be a boolean");
+      }
+      setCodexShowLegacyModels(enabled);
+      if (tokenManager !== null) {
+        await codexPlugin.fetchModels(tokenManager).catch((error) => {
+          console.warn(
+            "[IPC] Failed to refresh Codex model catalog after toggling legacy models:",
+            error instanceof Error ? error.message : String(error),
+          );
+        });
       }
     },
   );
