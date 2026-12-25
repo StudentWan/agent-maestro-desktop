@@ -122,4 +122,35 @@ describe('CopilotClient', () => {
       await expect(client.chatCompletionStream(request)).rejects.toThrow('Copilot API stream error')
     })
   })
+
+  it('sets Copilot-Vision-Request header when messages contain image_url parts', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 'cmpl-1', object: 'chat.completion', created: 0, model: 'gemini-4-neon', choices: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const tokenManager = {
+      getToken: vi.fn().mockResolvedValue('tok-vision'),
+    } as never
+    const client = new CopilotClient(tokenManager)
+    await client.chatCompletion({
+      model: 'gemini-4-neon',
+      stream: false,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'describe this' },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+          ],
+        },
+      ],
+    })
+
+    const headers = fetchMock.mock.calls[0][1].headers as Record<string, string>
+    expect(headers['Copilot-Vision-Request']).toBe('true')
+  })
 })

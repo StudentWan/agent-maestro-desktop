@@ -307,7 +307,13 @@ describe("convertResponsesToOpenAI", () => {
     };
     const result = convertResponsesToOpenAI(req);
     expect(result.messages).toEqual([
-      { role: "user", content: "tell me about rust[Image content omitted]" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "tell me about rust" },
+          { type: "image_url", image_url: { url: "https://x.test/a.png" } },
+        ],
+      },
       { role: "assistant", content: "rust is..." },
       // `developer` is collapsed to `system` for ChatCompletions.
       { role: "system", content: "be brief" },
@@ -719,7 +725,14 @@ describe("convertResponsesToOpenAI", () => {
     expect(result.messages[2]).toEqual({
       role: "tool",
       tool_call_id: "call_img",
-      content: "Loaded image: [Image content omitted]",
+      content: "Loaded image: ",
+    });
+    expect(result.messages[3]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "[Image output from tool view_image (call_img)]" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+      ],
     });
   });
 

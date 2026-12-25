@@ -1,5 +1,6 @@
 import type {
   CopilotCompletionRequest,
+  CopilotContentPart,
   CopilotMessage,
   CopilotToolCall,
 } from "../../../copilot/types";
@@ -217,6 +218,7 @@ function appendInputItems(
       const usedIdsInBatch = new Set<string>();
       const toolCalls: CopilotToolCall[] = [];
       const toolResponses: CopilotMessage[] = [];
+      const trailingToolImageParts: CopilotContentPart[] = [];
 
       for (const { index: callIdx, item: callItem } of batchCalls) {
         const rawCallId = normalizeCallId(callItem.call_id);
@@ -270,12 +272,21 @@ function appendInputItems(
           },
         });
 
-        const outputContent =
-          matchedOutputIdx !== undefined
-            ? stringifyToolOutput(
-                (items[matchedOutputIdx] as ToolOutputInputItem).output,
-              )
-            : "[No tool output recorded]";
+        let outputContent = "[No tool output recorded]";
+        if (matchedOutputIdx !== undefined) {
+          const matchedOutput = (items[matchedOutputIdx] as ToolOutputInputItem).output;
+          const extractedImages = extractImageParts(matchedOutput);
+          if (extractedImages.length > 0) {
+            const textOnly = stringifyToolOutput(matchedOutput, { omitImagePlaceholder: true });
+            outputContent = textOnly || "Image loaded (attached in the following user message).";
+            trailingToolImageParts.push(
+              { type: "text", text: `[Image output from tool ${toolName} (${effectiveCallId})]` },
+              ...extractedImages,
+            );
+          } else {
+            outputContent = stringifyToolOutput(matchedOutput);
+          }
+        }
 
         toolResponses.push({
           role: "tool",
@@ -290,6 +301,12 @@ function appendInputItems(
         tool_calls: toolCalls,
       });
       messages.push(...toolResponses);
+      if (trailingToolImageParts.length > 0) {
+        messages.push({
+          role: "user",
+          content: trailingToolImageParts,
+        });
+      }
 
       i = cursor - 1;
       continue;
@@ -299,11 +316,11 @@ function appendInputItems(
       if (consumedOutputIndices.has(i)) {
         continue;
       }
-      const standaloneText = formatStandaloneToolOutput(item);
-      if (standaloneText !== null) {
+      const standaloneContent = formatStandaloneToolOutput(item);
+      if (standaloneContent !== null) {
         messages.push({
           role: "user",
-          content: standaloneText,
+          content: standaloneContent,
         });
       }
       continue;
@@ -311,6 +328,11 @@ function appendInputItems(
 
     if (item.type === "message" || item.type === undefined) {
       const role = item.role;
+      if (role === "user") {
+        const userContent = convertUserMessageContent(item.content);
+        messages.push({ role: "user", content: userContent });
+        continue;
+      }
       const text = stringifyMessageContent(item.content);
       // Skip empty or whitespace-only assistant text items (e.g. a lone "\n"
       // left behind by an aborted/stalled Gemini turn); Gemini ChatCompletions
@@ -424,8 +446,105 @@ function serializeCustomToolInput(
   return JSON.stringify({ input: stringifyToolOutput(input) });
 }
 
-function formatStandaloneToolOutput(item: ToolOutputInputItem): string | null {
-  const body = stringifyToolOutput(item.output);
+function extractImageUrlPart(
+  part: ResponsesContentPart,
+): Extract<CopilotContentPart, { type: "image_url" }> | null {
+  if (!part || typeof part !== "object") return null;
+  if (part.type !== "input_image" && part.type !== "image_url") return null;
+  const raw = part.image_url;
+  const url =
+    typeof raw === "string"
+      ? raw.trim()
+      : raw && typeof raw === "object" && typeof raw.url === "string"
+        ? raw.url.trim()
+        : "";
+  if (!url) return null;
+  return {
+    type: "image_url",
+    image_url: {
+      url,
+      ...(part.detail ? { detail: part.detail } : {}),
+    },
+  };
+}
+
+function extractImageParts(
+  content: string | ResponsesContentPart[] | Record<string, unknown> | undefined | null,
+): Array<Extract<CopilotContentPart, { type: "image_url" }>> {
+  if (!Array.isArray(content)) return [];
+  const images: Array<Extract<CopilotContentPart, { type: "image_url" }>> = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const img = extractImageUrlPart(part);
+    if (img) images.push(img);
+  }
+  return images;
+}
+
+/**
+ * Convert a user message's `content` into either a plain string (when there are
+ * no valid image parts) or an OpenAI ChatCompletions multimodal content array
+ * preserving `input_image` / `image_url` parts for vision-capable models such
+ * as Gemini.
+ */
+function convertUserMessageContent(
+  content: string | ResponsesContentPart[] | undefined,
+): string | CopilotContentPart[] {
+  if (content === undefined || content === null) return "";
+  if (typeof content === "string") return content;
+
+  const images = extractImageParts(content);
+  if (images.length === 0) {
+    return stringifyMessageContent(content);
+  }
+
+  const parts: CopilotContentPart[] = [];
+  let textBuffer = "";
+  const flushText = () => {
+    if (textBuffer.length > 0) {
+      parts.push({ type: "text", text: textBuffer });
+      textBuffer = "";
+    }
+  };
+
+  for (const part of content) {
+    if (typeof part === "string") {
+      textBuffer += part;
+      continue;
+    }
+    if (!part || typeof part !== "object") continue;
+    switch (part.type) {
+      case "input_text":
+      case "output_text":
+      case "text":
+        textBuffer += part.text ?? "";
+        break;
+      case "input_image":
+      case "image_url": {
+        const img = extractImageUrlPart(part);
+        if (img) {
+          flushText();
+          parts.push(img);
+        } else {
+          textBuffer += "[Image content omitted]";
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  flushText();
+  return parts.length > 0 ? parts : "";
+}
+
+function formatStandaloneToolOutput(
+  item: ToolOutputInputItem,
+): string | CopilotContentPart[] | null {
+  const images = extractImageParts(item.output);
+  const body = stringifyToolOutput(item.output, {
+    omitImagePlaceholder: images.length > 0,
+  });
   const name = typeof item.name === "string" ? item.name.trim() : "";
   const namespace =
     typeof item.namespace === "string" ? item.namespace.trim() : "";
@@ -436,22 +555,28 @@ function formatStandaloneToolOutput(item: ToolOutputInputItem): string | null {
       ? `${namespace}/${name}`
       : name || namespace || callId;
 
-  if (!body && !qualifier) {
+  if (!body && !qualifier && images.length === 0) {
     return null;
   }
 
   const header = qualifier ? `[Tool output: ${qualifier}]` : "[Tool output]";
-  return body ? `${header}\n${body}` : header;
+  const text = body ? `${header}\n${body}` : header;
+  if (images.length > 0) {
+    return [{ type: "text", text }, ...images];
+  }
+  return text;
 }
 
 function stringifyToolOutput(
   output: string | ResponsesContentPart[] | Record<string, unknown> | undefined | null,
+  options?: { omitImagePlaceholder?: boolean },
 ): string {
   if (output === undefined || output === null) return "";
   if (typeof output === "string") return output;
   if (Array.isArray(output)) {
-    const text = stringifyMessageContent(output);
-    return text || JSON.stringify(output);
+    const text = stringifyMessageContent(output, options);
+    if (text) return text;
+    return options?.omitImagePlaceholder ? "" : JSON.stringify(output);
   }
   if (typeof output === "object") {
     return JSON.stringify(output);
@@ -461,12 +586,11 @@ function stringifyToolOutput(
 
 /**
  * Flatten a `content` field (string or content-parts array) into a single
- * string for the ChatCompletions side. Copilot's `chat/completions` accepts
- * plain string content; we drop image parts with a placeholder so the
- * surrounding text isn't lost.
+ * string for roles that require plain-text content (system/assistant/tool).
  */
 function stringifyMessageContent(
   content: string | ResponsesContentPart[] | undefined,
+  options?: { omitImagePlaceholder?: boolean },
 ): string {
   if (content === undefined || content === null) return "";
   if (typeof content === "string") return content;
@@ -486,10 +610,9 @@ function stringifyMessageContent(
         break;
       case "input_image":
       case "image_url":
-        // Copilot's chat completions endpoint doesn't accept inline images
-        // for every model — drop with a marker so we don't silently change
-        // the prompt's meaning.
-        out += "[Image content omitted]";
+        if (!options?.omitImagePlaceholder) {
+          out += "[Image content omitted]";
+        }
         break;
       default:
         // Unknown part type — skip.
