@@ -74,7 +74,7 @@ export function convertResponsesToOpenAIWithMapping(
   // Convert tools first so namespaced function_call history items use the
   // exact same flattened names as the tool declarations sent upstream.
   const { tools, mapping: toolNameMapping } =
-    convertResponsesToolsToOpenAIWithMapping(request.tools);
+    convertResponsesToolsToOpenAIWithMapping(request.tools, request.model);
 
   const messages: CopilotMessage[] = [];
 

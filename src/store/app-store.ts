@@ -9,6 +9,7 @@ const store = new Store<StoreSchema>({
     proxyPort: DEFAULT_PROXY_PORT,
     autoStart: true,
     showCodexGeminiReasoning: true,
+    codexRequiresOpenaiAuth: false,
     minimizeToTray: true,
     selectedModels: {},
     selectedModelContextWindows: {},
@@ -70,6 +71,14 @@ export function getShowCodexGeminiReasoning(): boolean {
 
 export function setShowCodexGeminiReasoning(enabled: boolean): void {
   store.set("showCodexGeminiReasoning", enabled);
+}
+
+export function getCodexRequiresOpenaiAuth(): boolean {
+  return store.get("codexRequiresOpenaiAuth");
+}
+
+export function setCodexRequiresOpenaiAuth(enabled: boolean): void {
+  store.set("codexRequiresOpenaiAuth", enabled);
 }
 
 export function getMinimizeToTray(): boolean {

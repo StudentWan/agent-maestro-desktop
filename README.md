@@ -53,6 +53,8 @@ The installer will be generated in the `out/make` directory.
 
 To hide Gemini's streamed reasoning summaries in Codex, turn off **Settings > Show Gemini reasoning summaries in Codex** in Agent Maestro. This local setting is on by default. Changes apply to new requests without restarting the proxy or editing Codex configuration. Answers, tool calls, reasoning effort, and existing conversation history are unaffected.
 
+To let Codex Desktop sign in to a ChatGPT account (for example, to enable mobile Remote Control) while keeping model inference routed through the local Agent Maestro proxy, turn on **Settings > Allow ChatGPT login in Codex (Remote Control)**. This local setting is off by default; when enabled, it writes `requires_openai_auth = true` to `[model_providers.agent-maestro]` in local `~/.codex/config.toml` and persists across Agent Maestro restarts. Restart Codex Desktop after changing this setting.
+
 ## FAQ
 
 ### Continuing Codex chats after switching Copilot accounts

@@ -46,6 +46,10 @@ const api = {
     ipcRenderer.invoke("settings:get-show-codex-gemini-reasoning" satisfies IpcChannels),
   setShowCodexGeminiReasoning: (enabled: boolean): Promise<void> =>
     ipcRenderer.invoke("settings:set-show-codex-gemini-reasoning" satisfies IpcChannels, enabled),
+  getCodexRequiresOpenaiAuth: (): Promise<boolean> =>
+    ipcRenderer.invoke("settings:get-codex-requires-openai-auth" satisfies IpcChannels),
+  setCodexRequiresOpenaiAuth: (enabled: boolean): Promise<void> =>
+    ipcRenderer.invoke("settings:set-codex-requires-openai-auth" satisfies IpcChannels, enabled),
 
   // Events from main process
   onAuthStatusChanged: (callback: (status: unknown) => void) => {
