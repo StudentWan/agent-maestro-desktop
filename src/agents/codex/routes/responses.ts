@@ -5,6 +5,7 @@ import { createParser } from "eventsource-parser";
 import type { CopilotClient } from "../../../copilot/client";
 import type { CopilotResponsesClient } from "../responses-client";
 import { createResponsesItemIdNormalizer } from "../responses-stream";
+import { pruneOldInlineImages } from "../responses-history";
 import { CopilotUpstreamError } from "../../../copilot/upstream-error";
 import {
   IncompatibleEncryptedCompactionError,
@@ -861,7 +862,21 @@ export function registerResponsesRoute(
       return await handleViaOpenAIPassthrough();
     }
 
-    try {
+    // Copilot's upstream gateway enforces an HTTP payload size limit (~6-7 MB)
+    // regardless of the model's token context window. A few `view_image` calls
+    // accumulate multi-MB base64 PNGs in history and trigger HTTP 413 even at
+    // <10% token usage. Prune the oldest inline images proactively when the
+    // request exceeds our safe byte budget, and fall back to stripping any
+    // remaining inline images once if upstream still returns HTTP 413.
+    const proactivePruned = pruneOldInlineImages(requestBody);
+    if (proactivePruned) {
+      console.warn(
+        `[Codex Responses Route] Pruned ${proactivePruned.omittedCount} older inline image(s) (~${Math.round(proactivePruned.savedBytes / 1024)} KB) for model=${originalModel} to avoid upstream 413`,
+      );
+      requestBody = proactivePruned.request;
+    }
+
+    const executeCopilotRequest = async () => {
       const useNativeResponses =
         !services.chat || prefersResponsesEndpoint(originalModel);
 
@@ -881,6 +896,24 @@ export function registerResponsesRoute(
       }
 
       return await handleViaChatCompletions();
+    };
+
+    try {
+      try {
+        return await executeCopilotRequest();
+      } catch (error) {
+        if (error instanceof CopilotUpstreamError && error.status === 413) {
+          const fallbackPruned = pruneOldInlineImages(requestBody, { dropAll: true });
+          if (fallbackPruned) {
+            console.warn(
+              `[Codex Responses Route] Upstream returned 413 for model=${originalModel}; retrying once after omitting ${fallbackPruned.omittedCount} remaining inline image(s) (~${Math.round(fallbackPruned.savedBytes / 1024)} KB)`,
+            );
+            requestBody = fallbackPruned.request;
+            return await executeCopilotRequest();
+          }
+        }
+        throw error;
+      }
     } catch (error) {
       if (error instanceof IncompatibleEncryptedCompactionError) {
         c.set("loggedError", error.message);

@@ -2166,4 +2166,124 @@ describe("codex responses route", () => {
     expect(allowedRes.status).toBe(200);
     expect(chatCompletion).toHaveBeenCalledTimes(1);
   });
+
+  it("proactively prunes oldest inline images before forwarding when request exceeds safe byte budget", async () => {
+    const bigPng = "data:image/png;base64," + "A".repeat(1_600_000);
+    const recentPng = "data:image/png;base64," + "B".repeat(1_000_000);
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "chatcmpl-pruned",
+      object: "chat.completion",
+      created: 1700000000,
+      model: "gemini-4-neon",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "Slides look good." },
+          finish_reason: "stop",
+        },
+      ],
+    });
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion, chatCompletionStream: vi.fn() },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        input: [
+          { type: "function_call", call_id: "c1", name: "view_image", arguments: "{}" },
+          {
+            type: "function_call_output",
+            call_id: "c1",
+            output: [{ type: "input_image", image_url: bigPng }],
+          },
+          { type: "function_call", call_id: "c2", name: "view_image", arguments: "{}" },
+          {
+            type: "function_call_output",
+            call_id: "c2",
+            output: [{ type: "input_image", image_url: bigPng }],
+          },
+          { type: "function_call", call_id: "c3", name: "view_image", arguments: "{}" },
+          {
+            type: "function_call_output",
+            call_id: "c3",
+            output: [{ type: "input_image", image_url: bigPng }],
+          },
+          { type: "function_call", call_id: "c4", name: "view_image", arguments: "{}" },
+          {
+            type: "function_call_output",
+            call_id: "c4",
+            output: [{ type: "input_image", image_url: recentPng }],
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(chatCompletion).toHaveBeenCalledTimes(1);
+    const sent = chatCompletion.mock.calls[0][0];
+    const serialized = JSON.stringify(sent);
+    // Oldest image(s) pruned to stay under the 4.5 MB budget, while the newest image is kept.
+    expect(serialized.length).toBeLessThanOrEqual(4_500_000);
+    expect(serialized).toContain(recentPng);
+    expect(serialized).toContain("Earlier image omitted");
+  });
+
+  it("retries once without remaining inline images when upstream still returns HTTP 413", async () => {
+    const mediumPng = "data:image/png;base64," + "C".repeat(200_000);
+    const chatCompletionStream = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new CopilotUpstreamError("Copilot API stream error (413)", 413, "Request Entity Too Large"),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          new TextEncoder().encode(
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "Recovered after 413" }, finish_reason: null }] })}\n\n` +
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+              "data: [DONE]\n\n",
+          ),
+        ),
+      );
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: true,
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: [
+              { type: "input_text", text: "Check this screenshot" },
+              { type: "input_image", image_url: mediumPng },
+            ],
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain("Recovered after 413");
+    expect(text).not.toContain("context_length_exceeded");
+    expect(chatCompletionStream).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(chatCompletionStream.mock.calls[0][0])).toContain(mediumPng);
+    expect(JSON.stringify(chatCompletionStream.mock.calls[1][0])).not.toContain(mediumPng);
+    expect(JSON.stringify(chatCompletionStream.mock.calls[1][0])).toContain("Earlier image omitted");
+  });
 });

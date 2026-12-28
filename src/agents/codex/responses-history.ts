@@ -112,3 +112,147 @@ export function prepareHistoryRecovery(body: unknown): HistoryRecovery | null {
   if (removedIds === 0 && removedReasoning === 0) return null;
   return { body: { ...request, input }, removedIds, removedReasoning };
 }
+
+/**
+ * Default upper bound for serialized request size before pruning older inline
+ * images (`data:image/...;base64,...`). Copilot's upstream gateway rejects
+ * bodies above ~6-7 MB with HTTP 413 Request Entity Too Large — even when the
+ * model's token count is far below its context window (e.g. a few `view_image`
+ * calls). Keeping total payload under 4.5 MB leaves headroom for headers and
+ * JSON expansion during ChatCompletions conversion while preserving recent
+ * images.
+ */
+export const DEFAULT_MAX_REQUEST_BYTES_WITH_IMAGES = 4_500_000;
+
+export interface ImagePruneResult<T> {
+  request: T;
+  omittedCount: number;
+  savedBytes: number;
+}
+
+interface InlineImageRef {
+  itemIndex: number;
+  field: "content" | "output";
+  partIndex: number;
+  size: number;
+}
+
+function getInlineImageSize(part: unknown): number {
+  if (!part || typeof part !== "object" || Array.isArray(part)) return 0;
+  const record = part as Record<string, unknown>;
+  if (record.type !== "input_image" && record.type !== "image_url") return 0;
+  const raw = record.image_url;
+  const url =
+    typeof raw === "string"
+      ? raw
+      : raw && typeof raw === "object" && !Array.isArray(raw) && typeof (raw as { url?: unknown }).url === "string"
+        ? (raw as { url: string }).url
+        : "";
+  if (!url.startsWith("data:")) return 0;
+  return url.length;
+}
+
+/**
+ * Strip oldest inline data-URL images from a Responses `input` array until the
+ * estimated serialized payload fits within `maxBytes` (or, when `dropAll` is
+ * true, strip every inline image for a last-resort 413 retry).
+ *
+ * The caller's saved thread history is never mutated; only the outgoing
+ * upstream request copy replaces omitted image parts with a short text note.
+ */
+export function pruneOldInlineImages<T extends { input?: unknown }>(
+  request: T,
+  options?: { maxBytes?: number; dropAll?: boolean },
+): ImagePruneResult<T> | null {
+  if (!request || typeof request !== "object" || !Array.isArray(request.input)) {
+    return null;
+  }
+
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_REQUEST_BYTES_WITH_IMAGES;
+  const dropAll = options?.dropAll === true;
+
+  const refs: InlineImageRef[] = [];
+  let totalImageBytes = 0;
+
+  for (let i = 0; i < request.input.length; i++) {
+    const item = request.input[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    for (const field of ["content", "output"] as const) {
+      const parts = record[field];
+      if (!Array.isArray(parts)) continue;
+      for (let j = 0; j < parts.length; j++) {
+        const size = getInlineImageSize(parts[j]);
+        if (size > 0) {
+          refs.push({ itemIndex: i, field, partIndex: j, size });
+          totalImageBytes += size;
+        }
+      }
+    }
+  }
+
+  if (refs.length === 0) return null;
+
+  // Fast path: if we're not forcing a drop and even the full JSON length is
+  // comfortably below the budget, avoid mutating anything.
+  let excessBytes = 0;
+  if (!dropAll) {
+    // Only compute full JSON length when inline images could plausibly push
+    // the request over budget.
+    const serializedLength =
+      totalImageBytes > maxBytes / 2 ? JSON.stringify(request).length : 0;
+    if (serializedLength <= maxBytes) {
+      return null;
+    }
+    excessBytes = serializedLength - maxBytes;
+  }
+
+  // Drop oldest inline images first, preserving the most recent ones whenever
+  // possible. If even the newest images alone exceed `maxBytes`, we keep
+  // dropping until under budget (or all inline images are omitted).
+  const toOmit = new Map<string, number>();
+  let savedBytes = 0;
+  for (const ref of refs) {
+    if (!dropAll && savedBytes >= excessBytes) break;
+    toOmit.set(`${ref.itemIndex}:${ref.field}:${ref.partIndex}`, ref.size);
+    savedBytes += ref.size;
+  }
+
+  if (toOmit.size === 0) return null;
+
+  const newInput = request.input.map((item, i) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const record = item as Record<string, unknown>;
+    let itemChanged = false;
+    let updated: Record<string, unknown> = record;
+
+    for (const field of ["content", "output"] as const) {
+      const parts = record[field];
+      if (!Array.isArray(parts)) continue;
+      let partsChanged = false;
+      const newParts = parts.map((part, j) => {
+        if (!toOmit.has(`${i}:${field}:${j}`)) return part;
+        partsChanged = true;
+        return {
+          type: "input_text",
+          text: "[Earlier image omitted to stay within upstream request size limit]",
+        };
+      });
+      if (partsChanged) {
+        if (!itemChanged) {
+          updated = { ...record };
+          itemChanged = true;
+        }
+        updated[field] = newParts;
+      }
+    }
+
+    return updated;
+  });
+
+  return {
+    request: { ...request, input: newInput },
+    omittedCount: toOmit.size,
+    savedBytes,
+  };
+}
