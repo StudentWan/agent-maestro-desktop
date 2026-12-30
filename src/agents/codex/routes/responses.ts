@@ -5,7 +5,11 @@ import { createParser } from "eventsource-parser";
 import type { CopilotClient } from "../../../copilot/client";
 import type { CopilotResponsesClient } from "../responses-client";
 import { createResponsesItemIdNormalizer } from "../responses-stream";
-import { pruneOldInlineImages } from "../responses-history";
+import {
+  compressLargeInlineImages,
+  pruneOldInlineImages,
+} from "../responses-history";
+import type { InlineImageCompressor } from "../inline-image-compressor";
 import { CopilotUpstreamError } from "../../../copilot/upstream-error";
 import {
   IncompatibleEncryptedCompactionError,
@@ -42,6 +46,8 @@ export interface CodexResponsesServices {
   isOpenAIPassthroughEnabled?: () => boolean;
   allowLegacyModels?: () => boolean;
   showGeminiReasoning?: boolean;
+  /** Optional override for inline image compression (used by tests). */
+  compressInlineImage?: InlineImageCompressor;
 }
 
 function resolveServices(
@@ -863,11 +869,23 @@ export function registerResponsesRoute(
     }
 
     // Copilot's upstream gateway enforces an HTTP payload size limit (~6-7 MB)
-    // regardless of the model's token context window. A few `view_image` calls
-    // accumulate multi-MB base64 PNGs in history and trigger HTTP 413 even at
-    // <10% token usage. Prune the oldest inline images proactively when the
-    // request exceeds our safe byte budget, and fall back to stripping any
-    // remaining inline images once if upstream still returns HTTP 413.
+    // regardless of the model's token context window. Even a single high-DPI
+    // PNG screenshot (5-6 MB base64) or a few `view_image` calls can trigger
+    // HTTP 413 at <10% token usage. First re-encode oversized inline images to
+    // compact JPEG so the model still sees them; then prune the oldest inline
+    // images only if the request still exceeds our safe byte budget; finally,
+    // if upstream still returns HTTP 413, retry after aggressive compression
+    // and (as a last resort) omitting any remaining inline images.
+    const proactiveCompressed = compressLargeInlineImages(requestBody, {
+      compressor: services.compressInlineImage,
+    });
+    if (proactiveCompressed) {
+      console.warn(
+        `[Codex Responses Route] Compressed ${proactiveCompressed.compressedCount} inline image(s) (saved ~${Math.round(proactiveCompressed.savedBytes / 1024)} KB) for model=${originalModel} to avoid upstream 413`,
+      );
+      requestBody = proactiveCompressed.request;
+    }
+
     const proactivePruned = pruneOldInlineImages(requestBody);
     if (proactivePruned) {
       console.warn(
@@ -903,6 +921,23 @@ export function registerResponsesRoute(
         return await executeCopilotRequest();
       } catch (error) {
         if (error instanceof CopilotUpstreamError && error.status === 413) {
+          const fallbackCompressed = compressLargeInlineImages(requestBody, {
+            force: true,
+            compressor: services.compressInlineImage,
+          });
+          if (fallbackCompressed) {
+            console.warn(
+              `[Codex Responses Route] Upstream returned 413 for model=${originalModel}; retrying after aggressively compressing ${fallbackCompressed.compressedCount} inline image(s) (saved ~${Math.round(fallbackCompressed.savedBytes / 1024)} KB)`,
+            );
+            requestBody = fallbackCompressed.request;
+            try {
+              return await executeCopilotRequest();
+            } catch (retryErr) {
+              if (!(retryErr instanceof CopilotUpstreamError && retryErr.status === 413)) {
+                throw retryErr;
+              }
+            }
+          }
           const fallbackPruned = pruneOldInlineImages(requestBody, { dropAll: true });
           if (fallbackPruned) {
             console.warn(

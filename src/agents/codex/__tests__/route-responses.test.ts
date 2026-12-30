@@ -2286,4 +2286,57 @@ describe("codex responses route", () => {
     expect(JSON.stringify(chatCompletionStream.mock.calls[1][0])).not.toContain(mediumPng);
     expect(JSON.stringify(chatCompletionStream.mock.calls[1][0])).toContain("Earlier image omitted");
   });
+
+  it("compresses a single >4.5MB inline PNG before pruning so the model still receives the image", async () => {
+    const hugePng = "data:image/png;base64," + "A".repeat(5_800_000);
+    const compactJpg = "data:image/jpeg;base64," + "B".repeat(500_000);
+    const compressInlineImage = vi.fn().mockReturnValue(compactJpg);
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "chatcmpl-compressed",
+      object: "chat.completion",
+      created: 1700000000,
+      model: "gemini-4-neon",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "I can see the widget placement clearly." },
+          finish_reason: "stop",
+        },
+      ],
+    });
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion, chatCompletionStream: vi.fn() },
+      compressInlineImage,
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: [
+              { type: "input_text", text: "Check this screenshot" },
+              { type: "input_image", image_url: hugePng },
+            ],
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(compressInlineImage).toHaveBeenCalledTimes(1);
+    expect(chatCompletion).toHaveBeenCalledTimes(1);
+    const sent = JSON.stringify(chatCompletion.mock.calls[0][0]);
+    expect(sent).toContain(compactJpg);
+    expect(sent).not.toContain(hugePng);
+    expect(sent).not.toContain("Earlier image omitted");
+  });
 });
