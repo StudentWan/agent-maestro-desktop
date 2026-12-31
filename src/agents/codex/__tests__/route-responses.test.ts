@@ -2432,4 +2432,70 @@ describe("codex responses route", () => {
     });
     expect(res.status).toBe(502);
   });
+
+  it("still classifies explicit 'max_tokens exceeded' errors as context_length_exceeded", async () => {
+    const app = new Hono();
+    const createResponse = vi.fn().mockRejectedValue(
+      new CopilotUpstreamError(
+        "Copilot Responses API error (400)",
+        400,
+        '{"error":{"message":"Request max_tokens exceeded for this model"}}',
+      ),
+    );
+    registerResponsesRoute(app, () => makeClient({ createResponse }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5.5", input: "hi" }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.status).toBe("incomplete");
+    expect(body.error?.code).toBe("context_length_exceeded");
+  });
+
+  it("strips stream_options and retries when ChatCompletions rejects stream_options with HTTP 400", async () => {
+    const encoder = new TextEncoder();
+    const chatCompletionStream = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new CopilotUpstreamError(
+          "Copilot API stream error (400)",
+          400,
+          '{"error":{"message":"Unrecognized parameter: stream_options"}}',
+        ),
+      )
+      .mockResolvedValueOnce({
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'data: {"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+              ),
+            );
+            controller.close();
+          },
+        }),
+      } as unknown as Response);
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-neon", input: "hi", stream: true }),
+    });
+
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain('"delta":"recovered"');
+    expect(chatCompletionStream).toHaveBeenCalledTimes(2);
+    expect(chatCompletionStream.mock.calls[0]?.[0]).toHaveProperty("stream_options");
+    expect(chatCompletionStream.mock.calls[1]?.[0]).not.toHaveProperty("stream_options");
+  });
 });

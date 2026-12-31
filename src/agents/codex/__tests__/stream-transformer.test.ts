@@ -625,6 +625,19 @@ describe("createResponsesStreamTransformer", () => {
         e.type === "response.function_call_arguments.delta",
     );
     expect(argDeltas.every((e) => typeof e.item_id === "string" && e.item_id.length > 0)).toBe(true);
+
+    // Strict Codex CLI invariant: never have two output items open simultaneously.
+    let openCount = 0;
+    for (const ev of events) {
+      if (ev.type === "response.output_item.added") {
+        openCount++;
+        expect(openCount).toBe(1);
+      } else if (ev.type === "response.output_item.done") {
+        openCount--;
+        expect(openCount).toBe(0);
+      }
+    }
+    expect(openCount).toBe(0);
   });
 
   it("emits response.incomplete when finish_reason is length after producing output", async () => {

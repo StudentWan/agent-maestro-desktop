@@ -102,6 +102,14 @@ function isReasoningEffortRejectedError(error: unknown): boolean {
   return text.includes("reasoning_effort");
 }
 
+function isStreamOptionsRejectedError(error: unknown): boolean {
+  if (!(error instanceof CopilotUpstreamError) || error.status !== 400) {
+    return false;
+  }
+  const text = `${error.message}\n${error.body}`.toLowerCase();
+  return text.includes("stream_options") || text.includes("include_usage");
+}
+
 const GEMINI_MODEL_RE = /^(google\/)?gemini-/i;
 
 function buildChatFallbackAttempts(
@@ -297,19 +305,29 @@ export function registerResponsesRoute(
       const openStreamWithReasoningFallback = async (
         req: CopilotCompletionRequest,
       ): Promise<Response> => {
-        try {
-          return await chatClient.chatCompletionStream(req, {
-            signal: abortController.signal,
-          });
-        } catch (error) {
-          if (req.reasoning_effort && isReasoningEffortRejectedError(error)) {
-            const { reasoning_effort: _, ...withoutEffort } = req;
-            return await chatClient.chatCompletionStream(withoutEffort, {
+        let currentReq = req;
+        for (let retry = 0; retry < 3; retry++) {
+          try {
+            return await chatClient.chatCompletionStream(currentReq, {
               signal: abortController.signal,
             });
+          } catch (error) {
+            if (currentReq.reasoning_effort && isReasoningEffortRejectedError(error)) {
+              const { reasoning_effort: _, ...withoutEffort } = currentReq;
+              currentReq = withoutEffort;
+              continue;
+            }
+            if (currentReq.stream_options && isStreamOptionsRejectedError(error)) {
+              const { stream_options: _, ...withoutStreamOptions } = currentReq;
+              currentReq = withoutStreamOptions;
+              continue;
+            }
+            throw error;
           }
-          throw error;
         }
+        return await chatClient.chatCompletionStream(currentReq, {
+          signal: abortController.signal,
+        });
       };
 
       const completeWithReasoningFallback = async (
@@ -1279,7 +1297,7 @@ export function registerResponsesRoute(
 }
 
 const CONTEXT_EXCEEDED_PATTERNS =
-  /context.*(length|window|limit)|too many tokens|payload[\s_-]?too[\s_-]?large|prompt.*too.*long|exceeds[\s_-]?(?:the[\s_-]?)?(?:max(?:imum)?[\s_-]?tokens|context)/i;
+  /context.*(length|window|limit)|too many tokens|payload[\s_-]?too[\s_-]?large|prompt.*too.*long|max(?:imum)?[\s_-]?tokens.*(?:exceeded|limit)|exceeds[\s_-]?(?:the[\s_-]?)?(?:max(?:imum)?[\s_-]?tokens|context)/i;
 
 function isContextWindowExceededError(error: unknown, message: string): boolean {
   if (error instanceof CopilotUpstreamError) {

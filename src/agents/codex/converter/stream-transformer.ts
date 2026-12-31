@@ -183,11 +183,21 @@ export function createResponsesStreamTransformer(
       };
   let open: OpenBlock | null = null;
 
-  // Map OpenAI tool_call index → currently open tool block. Multiple tool calls
-  // may stream interleaved chunks before completion; keep them open in parallel
-  // and finalize all open tool blocks when a non-tool block starts or the
-  // stream terminates.
-  const toolBlocksByIndex = new Map<number, Extract<OpenBlock, { kind: "tool" }>>();
+  // Deferred tool call buffers for interleaved multi-tool streams: while one
+  // tool item is open and streaming live, chunks for other tool_call indices
+  // are buffered here and emitted sequentially once the active tool closes.
+  // This preserves Codex CLI's invariant (at most one open output item at a
+  // time) without corrupting interleaved parallel tool arguments.
+  interface BufferedToolCall {
+    toolIndex: number;
+    callId: string;
+    name: string;
+    namespace?: string;
+    accumulatedArgs: string;
+    order: number;
+  }
+  const bufferedToolsByIndex = new Map<number, BufferedToolCall>();
+  let bufferedToolOrder = 0;
 
   let messageStarted = false;
   let reasoningStarted = false;
@@ -342,30 +352,62 @@ export function createResponsesStreamTransformer(
       output_index: idx,
       item: finalItem,
     });
-    toolBlocksByIndex.delete(toolBlock.toolIndex);
     return out;
   }
 
-  function closeAllToolBlocks(): string {
-    if (toolBlocksByIndex.size === 0) return "";
+  function flushBufferedToolCalls(): string {
+    if (bufferedToolsByIndex.size === 0) return "";
     let out = "";
-    const ordered = Array.from(toolBlocksByIndex.values()).sort(
-      (a, b) => a.outputIndex - b.outputIndex,
+    const ordered = Array.from(bufferedToolsByIndex.values()).sort(
+      (a, b) => a.order - b.order,
     );
-    for (const toolBlock of ordered) {
-      out += closeToolBlock(toolBlock);
-    }
-    if (open?.kind === "tool") {
-      open = null;
+    bufferedToolsByIndex.clear();
+    for (const buffered of ordered) {
+      const outputIndex = ++streamState.outputIndex;
+      const itemId = `fc_${responseId}_${outputIndex}`;
+      const initialItem: ResponsesOutputItem = {
+        id: itemId,
+        type: "function_call",
+        call_id: buffered.callId,
+        name: buffered.name,
+        ...(buffered.namespace ? { namespace: buffered.namespace } : {}),
+        arguments: "",
+        status: "in_progress",
+      };
+      responseSnapshot.output.push(initialItem);
+      out += formatSSE({
+        type: "response.output_item.added",
+        sequence_number: nextSeq(),
+        output_index: outputIndex,
+        item: initialItem,
+      });
+      if (buffered.accumulatedArgs.length > 0) {
+        out += formatSSE({
+          type: "response.function_call_arguments.delta",
+          sequence_number: nextSeq(),
+          item_id: itemId,
+          output_index: outputIndex,
+          delta: buffered.accumulatedArgs,
+        });
+      }
+      out += closeToolBlock({
+        kind: "tool",
+        outputIndex,
+        toolIndex: buffered.toolIndex,
+        itemId,
+        callId: buffered.callId,
+        name: buffered.name,
+        namespace: buffered.namespace,
+        accumulatedArgs: buffered.accumulatedArgs,
+      });
     }
     return out;
   }
 
   function closeBlock(): string {
-    if (toolBlocksByIndex.size > 0 && (!open || open.kind === "tool")) {
-      return closeAllToolBlocks();
+    if (!open) {
+      return flushBufferedToolCalls();
     }
-    if (!open) return "";
     let out = "";
     if (open.kind === "text") {
       out += formatSSE({
@@ -423,7 +465,10 @@ export function createResponsesStreamTransformer(
         item: finalItem,
       });
     } else {
-      return closeAllToolBlocks();
+      out += closeToolBlock(open);
+      open = null;
+      out += flushBufferedToolCalls();
+      return out;
     }
     open = null;
     return out;
@@ -554,16 +599,47 @@ export function createResponsesStreamTransformer(
   ): string {
     pendingWhitespaceText = "";
     let out = "";
-    let block = toolBlocksByIndex.get(index) ?? null;
 
-    if (!block) {
-      // First chunk for this tool call → close any non-tool block (text /
-      // reasoning) before opening a new function_call item. Keep existing
-      // open tool blocks alive so interleaved multi-tool argument deltas stay
-      // attached to their original output_index & call_id.
-      if (open && open.kind !== "tool") {
-        out += closeBlock();
+    // If another tool call is currently open on the wire, buffer deltas for
+    // this tool index so we never have two items open simultaneously (Codex
+    // CLI expects strict sequential added -> delta -> done per output item)
+    // while still keeping interleaved argument deltas intact.
+    if (open?.kind === "tool" && open.toolIndex !== index) {
+      let buffered = bufferedToolsByIndex.get(index);
+      if (!buffered) {
+        const resolved = delta.function?.name
+          ? restoreResponsesToolCallName(delta.function.name, toolNameMapping)
+          : { name: "" };
+        buffered = {
+          toolIndex: index,
+          callId: delta.id || `call_${Date.now()}_${index}`,
+          name: resolved.name,
+          namespace: resolved.namespace,
+          accumulatedArgs: "",
+          order: bufferedToolOrder++,
+        };
+        bufferedToolsByIndex.set(index, buffered);
+      } else {
+        if (delta.id && buffered.callId.startsWith("call_")) {
+          buffered.callId = delta.id;
+        }
+        if (delta.function?.name && !buffered.name) {
+          const resolved = restoreResponsesToolCallName(
+            delta.function.name,
+            toolNameMapping,
+          );
+          buffered.name = resolved.name;
+          buffered.namespace = resolved.namespace;
+        }
       }
+      if (delta.function?.arguments) {
+        buffered.accumulatedArgs += delta.function.arguments;
+      }
+      return "";
+    }
+
+    if (!open || open.kind !== "tool") {
+      if (open) out += closeBlock();
       const outputIndex = ++streamState.outputIndex;
       const itemId = `fc_${responseId}_${outputIndex}`;
       const callId = delta.id || `call_${Date.now()}_${index}`;
@@ -571,7 +647,7 @@ export function createResponsesStreamTransformer(
         ? restoreResponsesToolCallName(delta.function.name, toolNameMapping)
         : { name: "" };
 
-      block = {
+      const block: Extract<OpenBlock, { kind: "tool" }> = {
         kind: "tool",
         outputIndex,
         toolIndex: index,
@@ -582,7 +658,6 @@ export function createResponsesStreamTransformer(
         accumulatedArgs: "",
       };
       open = block;
-      toolBlocksByIndex.set(index, block);
 
       const item: ResponsesOutputItem = {
         id: itemId,
@@ -601,12 +676,9 @@ export function createResponsesStreamTransformer(
         output_index: outputIndex,
         item,
       });
-    } else if (open && open.kind !== "tool") {
-      out += closeBlock();
-      open = block;
-    } else {
-      open = block;
     }
+
+    const block = open;
 
     // Keep the snapshot's name up-to-date if the model streamed the name in
     // a later chunk (rare, but the OpenAI spec allows it).
