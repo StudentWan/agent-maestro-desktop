@@ -8,6 +8,22 @@ import type { RequestLogEntry } from "../shared/types";
 import { createRequestLogger } from "./middleware/request-logger";
 import { registerHealthRoutes } from "./routes/health";
 
+const LOOPBACK_ORIGIN_RE =
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+
+/**
+ * Allow cross-origin browser requests ONLY from local loopback or packaged
+ * Electron renderer (`file://` / `"null"`). Untrusted web pages cannot read
+ * responses or preflight POST requests to the unauthenticated local proxy,
+ * while CLI/Node clients (DSH, Codex, Claude Code) send no `Origin` header
+ * and remain unaffected.
+ */
+export function resolveCorsOrigin(origin: string): string {
+  if (!origin) return "";
+  if (origin === "null" || origin.startsWith("file://")) return origin;
+  return LOOPBACK_ORIGIN_RE.test(origin) ? origin : "";
+}
+
 /**
  * Plugin-driven proxy server.
  *
@@ -103,7 +119,20 @@ export class ProxyServer {
   }
 
   private setupMiddleware(): void {
-    this.app.use(cors());
+    this.app.use(
+      cors({
+        origin: resolveCorsOrigin,
+        allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"],
+        allowHeaders: [
+          "Content-Type",
+          "Authorization",
+          "X-Agent-Maestro-Internal",
+          "x-api-key",
+          "anthropic-version",
+          "anthropic-beta",
+        ],
+      }),
+    );
 
     // Request logging
     this.app.use("*", createRequestLogger((entry) => {

@@ -3,6 +3,7 @@ import type { RequestLogEntry } from "../../shared/types";
 import {
   classifyRequestClient,
   filterRequestLogs,
+  formatCacheRate,
   formatDuration,
   formatErrorBody,
   formatTokenPair,
@@ -225,6 +226,7 @@ export default function RequestLog({ logs, onClear }: Props) {
                       : log.status === 429
                         ? "text-amber-300"
                         : "text-rose-400";
+                  const cacheRate = formatCacheRate(log.inputTokens, log.cachedTokens);
 
                   return (
                     <React.Fragment key={log.id}>
@@ -256,7 +258,15 @@ export default function RequestLog({ logs, onClear }: Props) {
                           </span>
                         </td>
                         <td className="py-2 pr-3 font-mono text-slate-300 whitespace-nowrap">
-                          {formatTokenPair(log.inputTokens, log.outputTokens)}
+                          <span>{formatTokenPair(log.inputTokens, log.outputTokens)}</span>
+                          {cacheRate && (
+                            <span
+                              title={`${log.cachedTokens?.toLocaleString()} cached prompt tokens (${cacheRate} hit)`}
+                              className="ml-1.5 px-1 py-0.2 rounded text-[10px] bg-emerald-500/10 text-emerald-300/90 border border-emerald-500/25"
+                            >
+                              {cacheRate}
+                            </span>
+                          )}
                         </td>
                         <td className="py-2 pr-3 whitespace-nowrap">
                           {log.thinkingLevel ? (
@@ -351,6 +361,25 @@ function RowDetails({ log }: { log: RequestLogEntry }) {
           <span>
             <span className="text-slate-500">Out:</span>{" "}
             <span className="text-slate-200">{log.outputTokens.toLocaleString()}</span>
+          </span>
+        )}
+        {log.cachedTokens !== undefined && log.cachedTokens > 0 && (
+          <span>
+            <span className="text-slate-500">Cached:</span>{" "}
+            <span className="text-emerald-300">
+              {log.cachedTokens.toLocaleString()}
+              {formatCacheRate(log.inputTokens, log.cachedTokens)
+                ? ` (${formatCacheRate(log.inputTokens, log.cachedTokens)})`
+                : ""}
+            </span>
+          </span>
+        )}
+        {log.reasoningTokens !== undefined && log.reasoningTokens > 0 && (
+          <span>
+            <span className="text-slate-500">Reasoning:</span>{" "}
+            <span className="text-indigo-300">
+              {log.reasoningTokens.toLocaleString()}
+            </span>
           </span>
         )}
       </div>

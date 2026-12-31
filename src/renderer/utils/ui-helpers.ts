@@ -45,6 +45,24 @@ export function formatTokenPair(
   }`;
 }
 
+export function formatCacheRate(
+  inputTokens?: number,
+  cachedTokens?: number,
+): string | null {
+  if (
+    typeof inputTokens !== "number" ||
+    typeof cachedTokens !== "number" ||
+    !Number.isFinite(inputTokens) ||
+    !Number.isFinite(cachedTokens) ||
+    inputTokens <= 0 ||
+    cachedTokens <= 0
+  ) {
+    return null;
+  }
+  const pct = Math.min(100, Math.round((cachedTokens / inputTokens) * 100));
+  return `${pct}%`;
+}
+
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "-";
   if (ms < 1000) return `${Math.round(ms)}ms`;

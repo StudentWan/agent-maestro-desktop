@@ -4,6 +4,7 @@ import {
   canPollCodespaces,
   classifyRequestClient,
   filterRequestLogs,
+  formatCacheRate,
   formatDuration,
   formatErrorBody,
   formatTokenCount,
@@ -49,6 +50,11 @@ describe("renderer ui-helpers", () => {
     expect(formatTokenPair(undefined, undefined)).toBe("-");
     expect(formatTokenPair(56, 85)).toBe("56 / 85");
     expect(formatTokenPair(1500, undefined)).toBe("1.5k / -");
+
+    expect(formatCacheRate(undefined, 100)).toBeNull();
+    expect(formatCacheRate(5080, 0)).toBeNull();
+    expect(formatCacheRate(5080, 5063)).toBe("100%");
+    expect(formatCacheRate(5771, 3714)).toBe("64%");
 
     expect(formatDuration(450)).toBe("450ms");
     expect(formatDuration(4230)).toBe("4.2s");

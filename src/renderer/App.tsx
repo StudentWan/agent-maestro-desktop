@@ -160,29 +160,29 @@ export default function App() {
           onReauthorize={() => void handleReauthorize()}
         />
 
-        {activeTab === "overview" && (
-          <>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {agents.map((agent) => (
-                <AgentPanel
-                  key={agent.id}
-                  agent={agent}
-                  authenticated={authStatus.authenticated}
-                  proxyRunning={proxyStatus.running}
-                  configReloadKey={`${config?.proxyPort ?? ""}:${configRevision}`}
-                  onCodexConfigChanged={handleCodexConfigChanged}
-                />
-              ))}
-              <DshGatewayPanel
+        {/* Keep Overview mounted across tab switches so model lists, card
+            drawers, and RequestLog filters/pagination never reset. */}
+        <div className={activeTab === "overview" ? "space-y-4" : "hidden"}>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {agents.map((agent) => (
+              <AgentPanel
+                key={agent.id}
+                agent={agent}
                 authenticated={authStatus.authenticated}
                 proxyRunning={proxyStatus.running}
-                proxyPort={effectivePort}
+                configReloadKey={`${config?.proxyPort ?? ""}:${configRevision}`}
+                onCodexConfigChanged={handleCodexConfigChanged}
               />
-            </div>
+            ))}
+            <DshGatewayPanel
+              authenticated={authStatus.authenticated}
+              proxyRunning={proxyStatus.running}
+              proxyPort={effectivePort}
+            />
+          </div>
 
-            <RequestLog logs={logs} onClear={handleClearLogs} />
-          </>
-        )}
+          <RequestLog logs={logs} onClear={handleClearLogs} />
+        </div>
 
         {/* Keep CodespacePanel mounted in DOM (hidden when inactive) so live tunnel status badge stays synced */}
         <div className={activeTab === "codespaces" ? "block" : "hidden"}>

@@ -735,4 +735,120 @@ describe("DeepSeek Harness gateway plugin (/dsh/v1/*)", () => {
     expect((await refreshed.json()).data).toHaveLength(0);
     expect(mockFetch).toHaveBeenCalledTimes(3);
   });
+
+  it("rejects non-object JSON payloads (null, array, primitive) with 400 instead of 500", async () => {
+    const app = new Hono();
+    dshPlugin.registerRoutes(app, () => makeClient());
+
+    for (const ep of ["/dsh/v1/chat/completions", "/dsh/v1/responses"]) {
+      for (const raw of ["null", "[]", '"str"', "42"]) {
+        const res = await app.request(ep, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: raw,
+        });
+        expect(res.status).toBe(400);
+        expect((await res.json()).error.code).toBe("invalid_json_object");
+      }
+    }
+  });
+
+  it("isolates individual caller aborts from concurrent /dsh/v1/models waiters", async () => {
+    let resolveFetch!: (val: unknown) => void;
+    mockFetch.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      }),
+    );
+
+    const app = new Hono();
+    registerDshRoutes(app, () => makeClient(), { modelsCacheTtlMs: 30_000 });
+
+    const ac1 = new AbortController();
+    const p1 = app.request(
+      new Request("http://localhost/dsh/v1/models", { signal: ac1.signal }),
+    );
+    const p2 = app.request(new Request("http://localhost/dsh/v1/models"));
+
+    // Abort caller 1 while upstream fetch is still pending
+    await Promise.resolve();
+    ac1.abort();
+
+    resolveFetch({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ data: [{ id: "gpt-6.2-sol", supported_endpoints: ["/responses"] }] }),
+    });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe(502);
+    expect(r2.status).toBe(200);
+    expect((await r2.json()).data.map((m: { id: string }) => m.id)).toEqual(["gpt-6.2-sol"]);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs cachedTokens and reasoningTokens on both /dsh/v1/chat/completions and /dsh/v1/responses", async () => {
+    const encoder = new TextEncoder();
+    const chatSse =
+      'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5771,"completion_tokens":36,"reasoning_tokens":18,"prompt_tokens_details":{"cached_tokens":3714}}}\n\n' +
+      "data: [DONE]\n\n";
+    const chatCompletionStream = vi.fn().mockResolvedValue({
+      body: new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(encoder.encode(chatSse));
+          c.close();
+        },
+      }),
+    } as unknown as Response);
+
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () =>
+        Promise.resolve({
+          id: "resp_cache",
+          output: [],
+          usage: {
+            input_tokens: 5080,
+            output_tokens: 30,
+            input_tokens_details: { cached_tokens: 5063 },
+            output_tokens_details: { reasoning_tokens: 22 },
+          },
+        }),
+    });
+
+    const logged: Array<Record<string, unknown>> = [];
+    const app = new Hono();
+    app.use("*", createRequestLogger((entry) => logged.push(entry as unknown as Record<string, unknown>)));
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletionStream }));
+
+    const rChat = await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(rChat.status).toBe(200);
+    await rChat.text();
+    const chatLog = logged[logged.length - 1];
+    expect(chatLog).toMatchObject({
+      inputTokens: 5771,
+      outputTokens: 36,
+      cachedTokens: 3714,
+      reasoningTokens: 18,
+    });
+
+    const rResp = await app.request("/dsh/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", stream: false, input: "hi" }),
+    });
+    expect(rResp.status).toBe(200);
+    const respLog = logged[logged.length - 1];
+    expect(respLog).toMatchObject({
+      inputTokens: 5080,
+      outputTokens: 30,
+      cachedTokens: 5063,
+      reasoningTokens: 22,
+    });
+  });
 });

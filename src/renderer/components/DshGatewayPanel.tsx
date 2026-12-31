@@ -43,7 +43,9 @@ export default function DshGatewayPanel({
       setFetchError(null);
       try {
         const url = `${baseUrl}/models${refresh ? "?refresh=1" : ""}`;
-        const res = await fetch(url);
+        const res = await fetch(url, {
+          headers: { "X-Agent-Maestro-Internal": "1" },
+        });
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }

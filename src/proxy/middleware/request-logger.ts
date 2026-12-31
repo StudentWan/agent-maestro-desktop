@@ -5,7 +5,14 @@ import type { RequestLogEntry, UpstreamErrorInfo } from "../../shared/types";
 export type RequestLogPatch = Partial<
   Pick<
     RequestLogEntry,
-    "status" | "durationMs" | "inputTokens" | "outputTokens" | "error" | "upstreamError"
+    | "status"
+    | "durationMs"
+    | "inputTokens"
+    | "outputTokens"
+    | "cachedTokens"
+    | "reasoningTokens"
+    | "error"
+    | "upstreamError"
   >
 >;
 
@@ -26,6 +33,8 @@ declare module "hono" {
     loggedStream: boolean;
     loggedInputTokens: number;
     loggedOutputTokens: number;
+    loggedCachedTokens: number;
+    loggedReasoningTokens: number;
     loggedThinkingLevel: string;
     loggedError: string;
     loggedUpstreamError: UpstreamErrorInfo;
@@ -87,6 +96,13 @@ export function createRequestLogger(onLog: LogCallback) {
     if (c.req.method === "HEAD" && c.req.path === "/") {
       return;
     }
+    if (
+      c.req.method === "GET" &&
+      c.req.path.endsWith("/models") &&
+      c.req.header("x-agent-maestro-internal") === "1"
+    ) {
+      return;
+    }
 
     const model = c.get("loggedModel") ?? formatRequestLabel(c.req.method, c.req.path);
     const stream =
@@ -94,6 +110,8 @@ export function createRequestLogger(onLog: LogCallback) {
       (c.req.header("accept")?.includes("text/event-stream") ?? false);
     const inputTokens = c.get("loggedInputTokens");
     const outputTokens = c.get("loggedOutputTokens");
+    const cachedTokens = c.get("loggedCachedTokens");
+    const reasoningTokens = c.get("loggedReasoningTokens");
     const thinkingLevel = c.get("loggedThinkingLevel");
     const upstreamError = c.get("loggedUpstreamError");
     let error = c.get("loggedError");
@@ -112,6 +130,8 @@ export function createRequestLogger(onLog: LogCallback) {
       stream,
       inputTokens,
       outputTokens,
+      cachedTokens,
+      reasoningTokens,
       thinkingLevel,
       error,
       upstreamError,
