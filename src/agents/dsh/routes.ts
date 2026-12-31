@@ -78,7 +78,7 @@ function isStreamOptionsRejectedError(error: unknown): boolean {
   return text.includes("stream_options") || text.includes("include_usage");
 }
 
-function sanitizeGenericResponsesBody(
+function sanitizeDshResponsesBody(
   raw: Record<string, unknown>,
   isStream: boolean,
 ): Record<string, unknown> {
@@ -141,20 +141,20 @@ function normalizeChatRequest(
 }
 
 /**
- * Register agent-agnostic OpenAI-compatible gateway routes:
- *   - POST /openai/v1/chat/completions
- *   - POST /openai/v1/responses
- *   - GET  /openai/v1/models
+ * Register DeepSeek Harness (`/dsh/v1/*`) Copilot gateway routes:
+ *   - GET  /dsh/v1/models          (supports optional `?endpoint=chat|responses`)
+ *   - POST /dsh/v1/chat/completions
+ *   - POST /dsh/v1/responses
  *
  * Completely isolated from Claude (`/v1/*`) and Codex (`/codex/v1/*`)
- * settings/toggles so general OpenAI-compatible clients (such as DeepSeek
- * Harness) can evolve independently without risking Codex or Claude behavior.
+ * settings/toggles so DeepSeek Harness can use Copilot cleanly without
+ * affecting existing Claude Code or Codex CLI workflows.
  */
-export function registerOpenAIChatRoutes(
+export function registerDshRoutes(
   app: Hono,
   getClient: () => CopilotClient | null,
 ): void {
-  app.get("/openai/v1/models", async (c: Context) => {
+  app.get("/dsh/v1/models", async (c: Context) => {
     const client = getClient();
     if (!client) {
       return c.json(
@@ -207,7 +207,7 @@ export function registerOpenAIChatRoutes(
         : [];
       const created = Math.floor(Date.now() / 1000);
       const endpointFilter = c.req.query("endpoint")?.trim();
-      const chatModels = rawModels.filter((m) => {
+      const models = rawModels.filter((m) => {
         if (!m || typeof m.id !== "string" || !m.id) return false;
         const lower = m.id.toLowerCase();
         if (lower.includes("embedding")) return false;
@@ -230,7 +230,7 @@ export function registerOpenAIChatRoutes(
 
       return c.json({
         object: "list",
-        data: chatModels.map((m) => {
+        data: models.map((m) => {
           const contextWindow = m.capabilities?.limits?.max_prompt_tokens;
           const maxOutputTokens = m.capabilities?.limits?.max_output_tokens;
           return {
@@ -258,7 +258,7 @@ export function registerOpenAIChatRoutes(
           error: {
             type: "api_error",
             code: "models_fetch_failed",
-            message: `Failed to fetch OpenAI Chat models: ${message}`,
+            message: `Failed to fetch DSH models: ${message}`,
           },
         },
         502,
@@ -266,7 +266,7 @@ export function registerOpenAIChatRoutes(
     }
   });
 
-  app.post("/openai/v1/chat/completions", async (c: Context) => {
+  app.post("/dsh/v1/chat/completions", async (c: Context) => {
     const client = getClient();
     if (!client) {
       return c.json(
@@ -443,7 +443,7 @@ export function registerOpenAIChatRoutes(
                   ? error.message
                   : "Copilot ChatCompletions stream interrupted";
               finalStreamError = msg.slice(0, 300);
-              console.error("[OpenAI Chat Route] Stream error:", msg);
+              console.error("[DSH Chat Route] Stream error:", msg);
             }
           } finally {
             reqSignal?.removeEventListener("abort", onRequestAbort);
@@ -494,9 +494,10 @@ export function registerOpenAIChatRoutes(
         return c.json(
           {
             error: {
-              type: error.status >= 400 && error.status < 500
-                ? "invalid_request_error"
-                : "api_error",
+              type:
+                error.status >= 400 && error.status < 500
+                  ? "invalid_request_error"
+                  : "api_error",
               message: error.body || message,
             },
           },
@@ -515,7 +516,7 @@ export function registerOpenAIChatRoutes(
     }
   });
 
-  app.post("/openai/v1/responses", async (c: Context) => {
+  app.post("/dsh/v1/responses", async (c: Context) => {
     const client = getClient();
     if (!client) {
       return c.json(
@@ -567,7 +568,8 @@ export function registerOpenAIChatRoutes(
             type: "invalid_request_error",
             code: "unsupported_parameter",
             param: "previous_response_id",
-            message: "previous_response_id is not supported — Agent Maestro Desktop is stateless.",
+            message:
+              "previous_response_id is not supported — Agent Maestro Desktop is stateless.",
           },
         },
         400,
@@ -580,7 +582,8 @@ export function registerOpenAIChatRoutes(
             type: "invalid_request_error",
             code: "unsupported_parameter",
             param: "conversation",
-            message: "conversation is not supported — Agent Maestro Desktop is stateless.",
+            message:
+              "conversation is not supported — Agent Maestro Desktop is stateless.",
           },
         },
         400,
@@ -589,7 +592,7 @@ export function registerOpenAIChatRoutes(
 
     const isStream = rawBody.stream === true;
     const modelId = rawBody.model;
-    const sanitized = sanitizeGenericResponsesBody(rawBody, isStream);
+    const sanitized = sanitizeDshResponsesBody(rawBody, isStream);
 
     c.set("loggedModel", modelId);
     c.set("loggedStream", isStream);
@@ -618,7 +621,9 @@ export function registerOpenAIChatRoutes(
         ...(isStream
           ? buildCopilotStreamHeaders(bundle.token)
           : buildCopilotHeaders(bundle.token)),
-        ...(hasResponsesVisionInput(sanitized) ? { "Copilot-Vision-Request": "true" } : {}),
+        ...(hasResponsesVisionInput(sanitized)
+          ? { "Copilot-Vision-Request": "true" }
+          : {}),
       };
 
       const upstream = await fetch(`${baseUrl}/responses`, {
@@ -697,7 +702,10 @@ export function registerOpenAIChatRoutes(
                 ) {
                   maxSequenceNumber = parsed.sequence_number;
                 }
-                if (typeof parsed.response?.id === "string" && parsed.response.id.length > 0) {
+                if (
+                  typeof parsed.response?.id === "string" &&
+                  parsed.response.id.length > 0
+                ) {
                   lastResponseId = parsed.response.id;
                 }
                 if (
@@ -744,9 +752,10 @@ export function registerOpenAIChatRoutes(
             sseParser.feed(decoder.decode());
           } catch (error) {
             if (!abortController.signal.aborted) {
-              const safeMsg = "Copilot Responses stream interrupted before completion";
+              const safeMsg =
+                "Copilot Responses stream interrupted before completion";
               finalStreamError = safeMsg;
-              console.error("[OpenAI Responses Route] Stream error:", error);
+              console.error("[DSH Responses Route] Stream error:", error);
               const failed = {
                 type: "response.failed",
                 sequence_number: maxSequenceNumber + 1,
@@ -757,14 +766,20 @@ export function registerOpenAIChatRoutes(
                   status: "failed",
                   model: modelId,
                   output: [],
-                  error: { code: "upstream_stream_interrupted", message: safeMsg },
+                  error: {
+                    code: "upstream_stream_interrupted",
+                    message: safeMsg,
+                  },
                 },
               };
               const endedWithBoundary =
                 recentTail.endsWith("\n\n") || recentTail.endsWith("\r\n\r\n");
-              const leadingSep = wroteAnyBytes && !endedWithBoundary ? "\n\n" : "";
+              const leadingSep =
+                wroteAnyBytes && !endedWithBoundary ? "\n\n" : "";
               await s
-                .write(`${leadingSep}event: response.failed\ndata: ${JSON.stringify(failed)}\n\n`)
+                .write(
+                  `${leadingSep}event: response.failed\ndata: ${JSON.stringify(failed)}\n\n`,
+                )
                 .catch(() => {});
             }
           } finally {
@@ -780,9 +795,15 @@ export function registerOpenAIChatRoutes(
                 finalStreamError !== undefined)
             ) {
               updateRequestLog({
-                ...(finalInputTokens !== undefined ? { inputTokens: finalInputTokens } : {}),
-                ...(finalOutputTokens !== undefined ? { outputTokens: finalOutputTokens } : {}),
-                ...(finalStreamError !== undefined ? { error: finalStreamError } : {}),
+                ...(finalInputTokens !== undefined
+                  ? { inputTokens: finalInputTokens }
+                  : {}),
+                ...(finalOutputTokens !== undefined
+                  ? { outputTokens: finalOutputTokens }
+                  : {}),
+                ...(finalStreamError !== undefined
+                  ? { error: finalStreamError }
+                  : {}),
               });
             }
           }

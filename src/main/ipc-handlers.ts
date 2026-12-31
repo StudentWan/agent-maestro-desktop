@@ -46,11 +46,13 @@ import { AutoBridgeOrchestrator } from "../codespace/auto-bridge";
 import type { CodespaceConnection, CodespaceInfo, GhCliStatus } from "../codespace/types";
 import { claudePlugin } from "../agents/claude";
 import { codexPlugin } from "../agents/codex";
+import { dshPlugin } from "../agents/dsh";
 import {
   type AgentAppConfig,
   type AgentDescriptor,
   type AgentId,
   type AgentPlugin,
+  type ProxyRoutePlugin,
   type AgentWriteModelOptions,
   describeAgent,
 } from "../agents/types";
@@ -67,6 +69,14 @@ import type { DiagnosticLogLevel, DiagnosticLogSaveResult } from "../shared/type
  * being processed before any additive plugin).
  */
 const AGENTS: readonly AgentPlugin[] = [claudePlugin, codexPlugin];
+
+/**
+ * All HTTP route plugins mounted on ProxyServer. Includes gateway-only
+ * integrations (DeepSeek Harness at `/dsh/v1/*`) without altering `AGENTS`
+ * (which drives local config writers, single-model UI pickers, and Codespace
+ * remote-config scripts).
+ */
+const PROXY_PLUGINS: readonly ProxyRoutePlugin[] = [...AGENTS, dshPlugin];
 
 function getPlugin(agentId: string): AgentPlugin | undefined {
   return AGENTS.find((p) => p.id === agentId);
@@ -301,7 +311,7 @@ async function ensureProxyRunning(): Promise<void> {
   if (proxyServer?.isRunning()) return;
 
   const port = getProxyPort();
-  proxyServer = new ProxyServer(port, AGENTS);
+  proxyServer = new ProxyServer(port, PROXY_PLUGINS);
   proxyServer.setCopilotClient(copilotClient);
   proxyServer.setLogCallback((entry: RequestLogEntry) => {
     console.log(

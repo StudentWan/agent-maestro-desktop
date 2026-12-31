@@ -22,6 +22,26 @@ import type { TokenManager } from "../copilot/token-manager";
 
 export type AgentId = "claude" | "codex";
 
+/**
+ * Minimal HTTP-routing plugin contract consumed by `ProxyServer`.
+ *
+ * Full coding-agent plugins (`AgentPlugin`, e.g. Claude Code and Codex CLI)
+ * also own local config files, UI model pickers, and Codespace remote scripts.
+ * Gateway-only integrations (such as DeepSeek Harness at `/dsh/v1/*`, where
+ * the client manages its own multi-model catalog and selection) only need to
+ * implement this routing slice, keeping `ProxyServer` completely decoupled
+ * from concrete agent implementations while leaving `AgentId` / Codespace
+ * untouched.
+ */
+export interface ProxyRoutePlugin {
+  /** Stable identifier for logging and diagnostics. */
+  readonly id: string;
+  /** URL prefix for this plugin's routes (e.g. "", "/codex", "/dsh"). */
+  readonly routePrefix: string;
+  /** Register HTTP routes on the shared Hono app. */
+  registerRoutes(app: Hono, getClient: () => CopilotClient | null): void;
+}
+
 export interface AgentModelInfo {
   id: string;
   name: string;
@@ -175,7 +195,7 @@ export interface AgentRemoteConfig {
   buildRemoveScript(): string;
 }
 
-export interface AgentPlugin {
+export interface AgentPlugin extends ProxyRoutePlugin {
   /** Stable identifier — used in URLs, store, IPC, renderer. */
   readonly id: AgentId;
   /** Human-readable name shown in the UI ("Claude Code", "Codex CLI"). */

@@ -1,18 +1,20 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { Hono } from "hono";
-import { registerOpenAIChatRoutes } from "../routes/openai-chat";
-import { createRequestLogger } from "../middleware/request-logger";
-import { CopilotUpstreamError } from "../../copilot/upstream-error";
-import type { CopilotClient } from "../../copilot/client";
+import { dshPlugin } from "../index";
+import { createRequestLogger } from "../../../proxy/middleware/request-logger";
+import { CopilotUpstreamError } from "../../../copilot/upstream-error";
+import type { CopilotClient } from "../../../copilot/client";
 
 const mockFetch = vi.fn();
 vi.stubGlobal("fetch", mockFetch);
 
-function makeClient(overrides: Partial<{
-  chatCompletion: ReturnType<typeof vi.fn>;
-  chatCompletionStream: ReturnType<typeof vi.fn>;
-  getTokenBundle: ReturnType<typeof vi.fn>;
-}> = {}): CopilotClient {
+function makeClient(
+  overrides: Partial<{
+    chatCompletion: ReturnType<typeof vi.fn>;
+    chatCompletionStream: ReturnType<typeof vi.fn>;
+    getTokenBundle: ReturnType<typeof vi.fn>;
+  }> = {},
+): CopilotClient {
   const getTokenBundle =
     overrides.getTokenBundle ??
     vi.fn().mockResolvedValue({
@@ -27,24 +29,40 @@ function makeClient(overrides: Partial<{
   } as unknown as CopilotClient;
 }
 
-describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
+describe("DeepSeek Harness gateway plugin (/dsh/v1/*)", () => {
   beforeEach(() => {
     mockFetch.mockReset();
   });
 
-  it("returns 401 when not authenticated", async () => {
+  it("exposes dedicated /dsh routePrefix and returns 401 when not authenticated", async () => {
+    expect(dshPlugin.id).toBe("dsh");
+    expect(dshPlugin.routePrefix).toBe("/dsh");
+
     const app = new Hono();
-    registerOpenAIChatRoutes(app, () => null);
+    dshPlugin.registerRoutes(app, () => null);
 
-    const modelsRes = await app.request("/openai/v1/models");
-    expect(modelsRes.status).toBe(401);
-
-    const chatRes = await app.request("/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gemini-4-neon", messages: [{ role: "user", content: "hi" }] }),
-    });
-    expect(chatRes.status).toBe(401);
+    expect((await app.request("/dsh/v1/models")).status).toBe(401);
+    expect(
+      (
+        await app.request("/dsh/v1/chat/completions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "gemini-4-neon",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request("/dsh/v1/responses", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi" }),
+        })
+      ).status,
+    ).toBe(401);
   });
 
   it("lists chat and responses models with capacity metadata and supports ?endpoint filter", async () => {
@@ -86,9 +104,9 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
       .mockResolvedValueOnce(mockCatalog());
 
     const app = new Hono();
-    registerOpenAIChatRoutes(app, () => makeClient());
+    dshPlugin.registerRoutes(app, () => makeClient());
 
-    const res = await app.request("/openai/v1/models");
+    const res = await app.request("/dsh/v1/models");
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.object).toBe("list");
@@ -107,10 +125,12 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
       supported_endpoints: ["/responses"],
     });
 
-    const chatOnly = await (await app.request("/openai/v1/models?endpoint=chat")).json();
+    const chatOnly = await (await app.request("/dsh/v1/models?endpoint=chat")).json();
     expect(chatOnly.data.map((m: { id: string }) => m.id)).toEqual(["gemini-4-neon"]);
 
-    const responsesOnly = await (await app.request("/openai/v1/models?endpoint=responses")).json();
+    const responsesOnly = await (
+      await app.request("/dsh/v1/models?endpoint=responses")
+    ).json();
     expect(responsesOnly.data.map((m: { id: string }) => m.id)).toEqual(["gpt-6.2-sol"]);
   });
 
@@ -120,14 +140,20 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
       object: "chat.completion",
       created: 1700000000,
       model: "gemini-4-neon",
-      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "ok" },
+          finish_reason: "stop",
+        },
+      ],
       usage: { prompt_tokens: 15, completion_tokens: 4, total_tokens: 19 },
     });
 
     const app = new Hono();
-    registerOpenAIChatRoutes(app, () => makeClient({ chatCompletion }));
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletion }));
 
-    const res = await app.request("/openai/v1/chat/completions", {
+    const res = await app.request("/dsh/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -164,10 +190,15 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
 
     const logged: Array<Record<string, unknown>> = [];
     const app = new Hono();
-    app.use("*", createRequestLogger((entry) => logged.push(entry as unknown as Record<string, unknown>)));
-    registerOpenAIChatRoutes(app, () => makeClient({ chatCompletionStream }));
+    app.use(
+      "*",
+      createRequestLogger((entry) =>
+        logged.push(entry as unknown as Record<string, unknown>),
+      ),
+    );
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletionStream }));
 
-    const res = await app.request("/openai/v1/chat/completions", {
+    const res = await app.request("/dsh/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -184,33 +215,12 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
     const sent = chatCompletionStream.mock.calls[0]?.[0];
     expect(sent.stream_options).toEqual({ include_usage: true });
     const latest = logged[logged.length - 1];
+    expect(latest?.path).toBe("/dsh/v1/chat/completions");
     expect(latest?.inputTokens).toBe(33);
     expect(latest?.outputTokens).toBe(7);
   });
 
-  it("preserves upstream HTTP status codes such as 429 instead of collapsing to 502", async () => {
-    const chatCompletion = vi.fn().mockRejectedValue(
-      new CopilotUpstreamError("Copilot API error (429)", 429, "rate limit exceeded"),
-    );
-
-    const app = new Hono();
-    registerOpenAIChatRoutes(app, () => makeClient({ chatCompletion }));
-
-    const res = await app.request("/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "gemini-4-neon",
-        messages: [{ role: "user", content: "hi" }],
-      }),
-    });
-
-    expect(res.status).toBe(429);
-    const body = await res.json();
-    expect(body.error.message).toContain("rate limit exceeded");
-  });
-
-  it("strips stream_options and retries on /openai/v1/chat/completions if upstream rejects it with 400", async () => {
+  it("strips stream_options and retries on /dsh/v1/chat/completions if upstream rejects it with 400", async () => {
     const encoder = new TextEncoder();
     const chatCompletionStream = vi
       .fn()
@@ -235,9 +245,9 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
       } as unknown as Response);
 
     const app = new Hono();
-    registerOpenAIChatRoutes(app, () => makeClient({ chatCompletionStream }));
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletionStream }));
 
-    const res = await app.request("/openai/v1/chat/completions", {
+    const res = await app.request("/dsh/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -254,7 +264,29 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
     expect(chatCompletionStream.mock.calls[1]?.[0]).not.toHaveProperty("stream_options");
   });
 
-  it("forwards /openai/v1/responses directly to Copilot /responses with Vision header, abort signal, and usage logging", async () => {
+  it("preserves upstream HTTP status codes such as 429 on /dsh/v1/chat/completions", async () => {
+    const chatCompletion = vi.fn().mockRejectedValue(
+      new CopilotUpstreamError("Copilot API error (429)", 429, "rate limit exceeded"),
+    );
+
+    const app = new Hono();
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletion }));
+
+    const res = await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(res.status).toBe(429);
+    const body = await res.json();
+    expect(body.error.message).toContain("rate limit exceeded");
+  });
+
+  it("forwards /dsh/v1/responses directly to Copilot /responses with Vision header, abort signal, and usage logging", async () => {
     const encoder = new TextEncoder();
     mockFetch.mockResolvedValueOnce({
       ok: true,
@@ -263,7 +295,7 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
         start(controller) {
           controller.enqueue(
             encoder.encode(
-              'event: response.completed\ndata: {"type":"response.completed","sequence_number":0,"response":{"id":"resp_g1","usage":{"input_tokens":51,"output_tokens":13}}}\n\n',
+              'event: response.completed\ndata: {"type":"response.completed","sequence_number":0,"response":{"id":"resp_dsh1","usage":{"input_tokens":51,"output_tokens":13}}}\n\n',
             ),
           );
           controller.close();
@@ -273,17 +305,22 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
 
     const logged: Array<Record<string, unknown>> = [];
     const app = new Hono();
-    app.use("*", createRequestLogger((entry) => logged.push(entry as unknown as Record<string, unknown>)));
-    registerOpenAIChatRoutes(app, () => makeClient());
+    app.use(
+      "*",
+      createRequestLogger((entry) =>
+        logged.push(entry as unknown as Record<string, unknown>),
+      ),
+    );
+    dshPlugin.registerRoutes(app, () => makeClient());
 
-    const res = await app.request("/openai/v1/responses", {
+    const res = await app.request("/dsh/v1/responses", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model: "gpt-6.2-sol",
         stream: true,
         store: false,
-        prompt_cache_key: "sess-1",
+        prompt_cache_key: "dsh-sess-1",
         input: [
           {
             role: "user",
@@ -297,7 +334,7 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
     });
 
     expect(res.status).toBe(200);
-    expect(await res.text()).toContain('"id":"resp_g1"');
+    expect(await res.text()).toContain('"id":"resp_dsh1"');
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [url, init] = mockFetch.mock.calls[0];
     expect(url).toBe("https://api.individual.githubcopilot.com/responses");
@@ -307,11 +344,12 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
     expect(sentBody).not.toHaveProperty("store");
     expect(sentBody).not.toHaveProperty("prompt_cache_key");
     const latest = logged[logged.length - 1];
+    expect(latest?.path).toBe("/dsh/v1/responses");
     expect(latest?.inputTokens).toBe(51);
     expect(latest?.outputTokens).toBe(13);
   });
 
-  it("preserves upstream 429 on /openai/v1/responses and rejects previous_response_id with 400", async () => {
+  it("preserves upstream 429 on /dsh/v1/responses and rejects previous_response_id with 400", async () => {
     mockFetch.mockResolvedValueOnce({
       ok: false,
       status: 429,
@@ -319,17 +357,21 @@ describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
     });
 
     const app = new Hono();
-    registerOpenAIChatRoutes(app, () => makeClient());
+    dshPlugin.registerRoutes(app, () => makeClient());
 
-    const badState = await app.request("/openai/v1/responses", {
+    const badState = await app.request("/dsh/v1/responses", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi", previous_response_id: "resp_old" }),
+      body: JSON.stringify({
+        model: "gpt-6.2-sol",
+        input: "hi",
+        previous_response_id: "resp_old",
+      }),
     });
     expect(badState.status).toBe(400);
     expect(mockFetch).not.toHaveBeenCalled();
 
-    const rateLimited = await app.request("/openai/v1/responses", {
+    const rateLimited = await app.request("/dsh/v1/responses", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi", stream: true }),

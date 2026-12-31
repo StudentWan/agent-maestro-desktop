@@ -3,11 +3,10 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 
 import type { CopilotClient } from "../copilot/client";
-import type { AgentPlugin } from "../agents/types";
+import type { ProxyRoutePlugin } from "../agents/types";
 import type { RequestLogEntry } from "../shared/types";
 import { createRequestLogger } from "./middleware/request-logger";
 import { registerHealthRoutes } from "./routes/health";
-import { registerOpenAIChatRoutes } from "./routes/openai-chat";
 
 /**
  * Plugin-driven proxy server.
@@ -26,9 +25,9 @@ export class ProxyServer {
   private onLogCallback?: (entry: RequestLogEntry) => void;
   private requestCount = 0;
   private countedRequestIds = new Set<string>();
-  private readonly plugins: readonly AgentPlugin[];
+  private readonly plugins: readonly ProxyRoutePlugin[];
 
-  constructor(port: number, plugins: readonly AgentPlugin[]) {
+  constructor(port: number, plugins: readonly ProxyRoutePlugin[]) {
     this.port = port;
     this.plugins = plugins;
     this.app = new Hono();
@@ -125,7 +124,6 @@ export class ProxyServer {
   private setupRoutes(): void {
     // Cross-agent
     registerHealthRoutes(this.app);
-    registerOpenAIChatRoutes(this.app, () => this.copilotClient);
 
     // Per-agent: each plugin owns its routes (model list, request handling).
     for (const plugin of this.plugins) {
