@@ -1,46 +1,69 @@
-import React from "react";
-import type { AuthStatus, ProxyStatus } from "../../shared/types";
+import React, { useCallback, useState } from "react";
 
 interface Props {
-  authStatus: AuthStatus;
-  proxyStatus: ProxyStatus;
+  proxyPort: number;
+  proxyRunning: boolean;
   appVersion: string;
 }
 
-export default function StatusBar({ authStatus, proxyStatus, appVersion }: Props) {
+const api = window.copilotBridge;
+
+export default function StatusBar({ proxyPort, proxyRunning, appVersion }: Props) {
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+
+  const handleQuickExportLogs = useCallback(async () => {
+    setExportStatus("Saving...");
+    try {
+      const result = await api.saveDiagnosticLog();
+      if (result?.canceled) {
+        setExportStatus(null);
+      } else if (result?.error) {
+        setExportStatus("Save failed");
+        setTimeout(() => setExportStatus(null), 2500);
+      } else {
+        setExportStatus("Logs saved");
+        setTimeout(() => setExportStatus(null), 2000);
+      }
+    } catch {
+      setExportStatus("Save failed");
+      setTimeout(() => setExportStatus(null), 2500);
+    }
+  }, []);
+
   return (
-    <footer className="px-6 py-2 bg-gray-800 border-t border-gray-700 flex items-center justify-between text-xs text-gray-400">
-      <div className="flex items-center gap-4">
-        <div className="flex items-center gap-1.5">
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              authStatus.authenticated ? "bg-green-400" : "bg-gray-500"
-            }`}
-          />
-          <span>{authStatus.authenticated ? `${authStatus.username}` : "Not logged in"}</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              proxyStatus.running ? "bg-green-400" : "bg-gray-500"
-            }`}
-          />
-          <span>
-            {proxyStatus.running
-              ? `Proxy :${proxyStatus.port}`
-              : "Proxy stopped"}
-          </span>
-        </div>
+    <footer className="px-4 py-1.5 bg-slate-900 border-t border-slate-800 flex items-center justify-between gap-3 text-[11px] text-slate-400 shrink-0">
+      <div className="flex items-center gap-3 min-w-0 truncate font-mono">
+        {proxyRunning ? (
+          <>
+            <span className="text-slate-500">Routes:</span>
+            <span className="text-indigo-300/90">:{proxyPort}/dsh/v1</span>
+            <span className="text-slate-700">·</span>
+            <span className="text-emerald-300/90">:{proxyPort}/codex/v1</span>
+            <span className="text-slate-700">·</span>
+            <span className="text-amber-300/90">:{proxyPort}/v1</span>
+          </>
+        ) : (
+          <span className="text-slate-500">Proxy server stopped</span>
+        )}
       </div>
-      <span>Agent Maestro Desktop {formatVersion(appVersion)}</span>
+      <div className="flex items-center gap-3 shrink-0">
+        <button
+          type="button"
+          onClick={() => void handleQuickExportLogs()}
+          className="text-slate-400 hover:text-slate-200 transition-colors"
+        >
+          {exportStatus ?? "Export logs"}
+        </button>
+        <span className="text-slate-700">|</span>
+        <span className="font-mono text-slate-500">
+          {formatVersion(appVersion)}
+        </span>
+      </div>
     </footer>
   );
 }
 
 function formatVersion(version: string): string {
-  if (version === "local") return "local";
-  // Pre-pend `v` only when the upstream string is a bare semver-ish version.
-  // The release workflow strips a leading `v` before writing package.json,
-  // so we always re-add it here for visual consistency.
+  if (version === "local") return "dev";
   return version.startsWith("v") ? version : `v${version}`;
 }
