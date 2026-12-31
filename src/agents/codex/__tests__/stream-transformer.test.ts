@@ -656,4 +656,45 @@ describe("createResponsesStreamTransformer", () => {
     expect(incomplete?.response.incomplete_details).toEqual({ reason: "max_output_tokens" });
     expect(events.some((e) => e.type === "response.completed")).toBe(false);
   });
+
+  it("preserves the original upstream call_id on buffered parallel tool calls if later deltas carry an id", async () => {
+    const sse = buildCopilotSSE([
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [
+              { index: 0, id: "call_first", type: "function", function: { name: "tool_a", arguments: "{}" } },
+              { index: 1, id: "call_real_second", type: "function", function: { name: "tool_b", arguments: "{\"k\":" } },
+            ],
+          },
+          finish_reason: null,
+        }],
+      },
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [
+              { index: 1, id: "call_spurious_overwrite", function: { arguments: "1}" } },
+            ],
+          },
+          finish_reason: null,
+        }],
+      },
+      { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+    ]);
+
+    const events = await runTransformer(sse);
+    const completed = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.completed" }> =>
+        e.type === "response.completed",
+    );
+    expect(completed?.response.output[1]).toMatchObject({
+      type: "function_call",
+      call_id: "call_real_second",
+      name: "tool_b",
+      arguments: "{\"k\":1}",
+    });
+  });
 });

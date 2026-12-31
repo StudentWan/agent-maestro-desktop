@@ -220,9 +220,9 @@ export function registerResponsesRoute(
       );
     }
 
-    let requestBody: ResponsesRequest;
+    let parsedBody: unknown;
     try {
-      requestBody = (await c.req.json()) as ResponsesRequest;
+      parsedBody = await c.req.json();
     } catch {
       return c.json(
         {
@@ -230,6 +230,37 @@ export function registerResponsesRoute(
             type: "invalid_request_error",
             code: "invalid_json",
             message: "Invalid JSON in request body",
+          },
+        },
+        400,
+      );
+    }
+
+    if (
+      parsedBody === null ||
+      typeof parsedBody !== "object" ||
+      Array.isArray(parsedBody)
+    ) {
+      return c.json(
+        {
+          error: {
+            type: "invalid_request_error",
+            code: "invalid_json_object",
+            message: "Request body must be a JSON object",
+          },
+        },
+        400,
+      );
+    }
+
+    let requestBody = parsedBody as ResponsesRequest;
+    if (typeof requestBody.model !== "string" || !requestBody.model.trim()) {
+      return c.json(
+        {
+          error: {
+            type: "invalid_request_error",
+            code: "missing_model",
+            message: "Field `model` is required",
           },
         },
         400,

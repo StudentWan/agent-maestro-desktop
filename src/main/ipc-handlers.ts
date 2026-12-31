@@ -973,6 +973,15 @@ export function registerIpcHandlers(): void {
   });
 
   // ---- DeepSeek Harness (DSH) read-only inspection & explicit manual sync ----
+  ipcMain.handle("dsh:list-models" satisfies IpcChannels, async () => {
+    const client =
+      copilotClient ?? (tokenManager ? new CopilotClient(tokenManager) : null);
+    if (!client) {
+      return [];
+    }
+    return fetchDshCatalogModels(client);
+  });
+
   ipcMain.handle("dsh:get-sync-status" satisfies IpcChannels, (): DshSyncStatus => {
     return getDshSyncStatus();
   });
@@ -984,7 +993,9 @@ export function registerIpcHandlers(): void {
       options?: { includeLegacy?: boolean; selectedModelIds?: string[] },
     ): Promise<DshSyncResult> => {
       const port = proxyServer?.getPort() ?? getProxyPort();
-      if (!copilotClient) {
+      const client =
+        copilotClient ?? (tokenManager ? new CopilotClient(tokenManager) : null);
+      if (!client) {
         const status = getDshSyncStatus();
         return {
           ok: false,
@@ -997,7 +1008,7 @@ export function registerIpcHandlers(): void {
         };
       }
       try {
-        const models = await fetchDshCatalogModels(copilotClient);
+        const models = await fetchDshCatalogModels(client);
         const result = syncDshLocalConfig({
           port,
           models,

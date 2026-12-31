@@ -247,12 +247,12 @@ describe('request-logger middleware', () => {
     })
   })
 
-  it('restricts proxy CORS origins to localhost/loopback and Electron file origins', () => {
+  it('restricts proxy CORS origins strictly to explicit localhost/loopback origins', () => {
     expect(resolveCorsOrigin('http://localhost:5173')).toBe('http://localhost:5173')
     expect(resolveCorsOrigin('http://127.0.0.1:23337')).toBe('http://127.0.0.1:23337')
     expect(resolveCorsOrigin('http://[::1]:3000')).toBe('http://[::1]:3000')
-    expect(resolveCorsOrigin('file://')).toBe('file://')
-    expect(resolveCorsOrigin('null')).toBe('null')
+    expect(resolveCorsOrigin('file://')).toBe('')
+    expect(resolveCorsOrigin('null')).toBe('')
     expect(resolveCorsOrigin('https://evil-attacker.example')).toBe('')
     expect(resolveCorsOrigin('http://localhost.evil.com')).toBe('')
   })

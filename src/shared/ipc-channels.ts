@@ -42,6 +42,7 @@ export type IpcChannels =
   | "codespace:dismiss"
   | "codespace:get-connections"
   // ---- DeepSeek Harness (DSH) explicit manual sync ----
+  | "dsh:list-models"
   | "dsh:get-sync-status"
   | "dsh:sync-config";
 

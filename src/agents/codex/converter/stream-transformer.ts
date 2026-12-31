@@ -191,6 +191,7 @@ export function createResponsesStreamTransformer(
   interface BufferedToolCall {
     toolIndex: number;
     callId: string;
+    hasUpstreamCallId: boolean;
     name: string;
     namespace?: string;
     accumulatedArgs: string;
@@ -613,6 +614,7 @@ export function createResponsesStreamTransformer(
         buffered = {
           toolIndex: index,
           callId: delta.id || `call_${Date.now()}_${index}`,
+          hasUpstreamCallId: Boolean(delta.id),
           name: resolved.name,
           namespace: resolved.namespace,
           accumulatedArgs: "",
@@ -620,8 +622,9 @@ export function createResponsesStreamTransformer(
         };
         bufferedToolsByIndex.set(index, buffered);
       } else {
-        if (delta.id && buffered.callId.startsWith("call_")) {
+        if (delta.id && !buffered.hasUpstreamCallId) {
           buffered.callId = delta.id;
+          buffered.hasUpstreamCallId = true;
         }
         if (delta.function?.name && !buffered.name) {
           const resolved = restoreResponsesToolCallName(

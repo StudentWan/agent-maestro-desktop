@@ -2498,4 +2498,20 @@ describe("codex responses route", () => {
     expect(chatCompletionStream.mock.calls[0]?.[0]).toHaveProperty("stream_options");
     expect(chatCompletionStream.mock.calls[1]?.[0]).not.toHaveProperty("stream_options");
   });
+
+  it("returns 400 for non-object JSON bodies and missing model instead of 500/502", async () => {
+    const app = new Hono();
+    registerResponsesRoute(app, () => makeClient({}));
+
+    for (const raw of ["null", "[]", "123", JSON.stringify({ input: "hi" }), JSON.stringify({ model: "  ", input: "hi" })]) {
+      const res = await app.request("/codex/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: raw,
+      });
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(body.error?.type).toBe("invalid_request_error");
+    }
+  });
 });

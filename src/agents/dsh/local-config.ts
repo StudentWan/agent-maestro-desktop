@@ -306,6 +306,12 @@ export function syncDshLocalConfig(params: {
   }
 
   const updatedKeys: string[] = [];
+  const nextManagedKeys = new Set(plan.providers.map((p) => p.key));
+  for (const managedKey of [DSH_RESPONSE_PROVIDER_KEY, DSH_CHAT_PROVIDER_KEY]) {
+    if (!nextManagedKeys.has(managedKey) && providersMap.has(managedKey)) {
+      providersMap.delete(managedKey);
+    }
+  }
   for (const provider of plan.providers) {
     const { key, ...providerValue } = provider;
     providersMap.set(key, doc.createNode(providerValue));
@@ -317,31 +323,37 @@ export function syncDshLocalConfig(params: {
   let credentialCreated = false;
   try {
     let credDoc: YAML.Document;
+    let skipCredWrite = false;
     if (fs.existsSync(credentialsPath)) {
       const credRaw = fs.readFileSync(credentialsPath, "utf8");
       credDoc = YAML.parseDocument(credRaw);
       if (credDoc.errors.length > 0 || !YAML.isMap(credDoc.contents)) {
-        credDoc = new YAML.Document({ version: 1, records: {}, refs: {} });
+        console.warn(
+          "[DSH Sync] Existing .credentials.yaml could not be parsed cleanly; skipping credential ref update to preserve user file.",
+        );
+        skipCredWrite = true;
       }
     } else {
       credDoc = new YAML.Document({ version: 1, records: {}, refs: {} });
     }
 
-    const credRoot = credDoc.contents as YAML.YAMLMap;
-    const rawRefs: unknown = credRoot.get("refs", true);
-    let refsMap: YAML.YAMLMap;
-    if (YAML.isMap(rawRefs)) {
-      refsMap = rawRefs;
-    } else {
-      refsMap = credDoc.createNode({}) as YAML.YAMLMap;
-      credRoot.set("refs", refsMap);
-    }
+    if (!skipCredWrite) {
+      const credRoot = credDoc.contents as YAML.YAMLMap;
+      const rawRefs: unknown = credRoot.get("refs", true);
+      let refsMap: YAML.YAMLMap;
+      if (YAML.isMap(rawRefs)) {
+        refsMap = rawRefs;
+      } else {
+        refsMap = credDoc.createNode({}) as YAML.YAMLMap;
+        credRoot.set("refs", refsMap);
+      }
 
-    const existingRef = refsMap.get(DSH_API_KEY_ENV);
-    if (typeof existingRef !== "string" || existingRef.trim().length === 0) {
-      refsMap.set(DSH_API_KEY_ENV, DSH_PLACEHOLDER_API_KEY);
-      writeFileAtomic(credentialsPath, credDoc.toString({ lineWidth: 0 }));
-      credentialCreated = true;
+      const existingRef = refsMap.get(DSH_API_KEY_ENV);
+      if (typeof existingRef !== "string" || existingRef.trim().length === 0) {
+        refsMap.set(DSH_API_KEY_ENV, DSH_PLACEHOLDER_API_KEY);
+        writeFileAtomic(credentialsPath, credDoc.toString({ lineWidth: 0 }));
+        credentialCreated = true;
+      }
     }
   } catch (err) {
     console.warn("[DSH Sync] Could not ensure placeholder credential ref:", err);

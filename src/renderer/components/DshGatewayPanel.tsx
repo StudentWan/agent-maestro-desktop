@@ -30,6 +30,7 @@ export default function DshGatewayPanel({
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const userEditedSelectionRef = useRef(false);
+  const loadRequestIdRef = useRef(0);
 
   const [syncStatus, setSyncStatus] = useState<DshSyncStatus | null>(null);
   const [syncStatusLoaded, setSyncStatusLoaded] = useState(false);
@@ -54,38 +55,42 @@ export default function DshGatewayPanel({
     }
   }, []);
 
-  const loadModels = useCallback(
-    async (refresh = false) => {
-      if (!authenticated || !proxyRunning) {
-        setCatalogModels([]);
-        setFetchError(null);
-        return;
-      }
-      setLoading(true);
+  const loadModels = useCallback(async () => {
+    const reqId = ++loadRequestIdRef.current;
+    if (!authenticated || !proxyRunning) {
+      setCatalogModels([]);
       setFetchError(null);
-      try {
-        const url = `${baseUrl}/models${refresh ? "?refresh=1" : ""}`;
-        const res = await fetch(url, {
-          headers: { "X-Agent-Maestro-Internal": "1" },
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const json = (await res.json()) as { data?: DshCatalogModel[] };
-        setCatalogModels(Array.isArray(json.data) ? json.data : []);
-      } catch (err) {
-        setFetchError(
-          err instanceof Error ? err.message : "Failed to inspect models",
-        );
-      } finally {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setFetchError(null);
+    try {
+      const models = (await api.dsh?.listModels()) as DshCatalogModel[] | undefined;
+      if (loadRequestIdRef.current !== reqId) return;
+      setCatalogModels(Array.isArray(models) ? models : []);
+    } catch (err) {
+      if (loadRequestIdRef.current !== reqId) return;
+      setFetchError(
+        err instanceof Error ? err.message : "Failed to inspect models",
+      );
+    } finally {
+      if (loadRequestIdRef.current === reqId) {
         setLoading(false);
       }
-    },
-    [authenticated, proxyRunning, baseUrl],
-  );
+    }
+  }, [authenticated, proxyRunning]);
 
   useEffect(() => {
-    void loadModels(false);
+    if (!authenticated) {
+      userEditedSelectionRef.current = false;
+      setSelectedIds(new Set());
+      setSyncNotice(null);
+    }
+  }, [authenticated]);
+
+  useEffect(() => {
+    void loadModels();
   }, [loadModels]);
 
   useEffect(() => {
@@ -150,14 +155,35 @@ export default function DshGatewayPanel({
   );
   const selectedResponsesCount = useMemo(
     () =>
-      (availableResponses?.models ?? []).filter((m) => selectedIds.has(m.id))
-        .length,
-    [availableResponses, selectedIds],
+      effectivePlan.providers.find((p) => p.api === "openai-responses")?.models
+        .length ?? 0,
+    [effectivePlan],
   );
   const selectedChatCount = useMemo(
     () =>
-      (availableChat?.models ?? []).filter((m) => selectedIds.has(m.id)).length,
-    [availableChat, selectedIds],
+      effectivePlan.providers.find((p) => p.api === "openai-completions")
+        ?.models.length ?? 0,
+    [effectivePlan],
+  );
+  const responsesAvailableCount = Math.max(
+    availableResponses?.models.length ?? 0,
+    selectedResponsesCount,
+  );
+  const chatAvailableCount = Math.max(
+    availableChat?.models.length ?? 0,
+    selectedChatCount,
+  );
+  const visibleSelectedCount = useMemo(
+    () =>
+      availablePlan.providers.reduce(
+        (sum, p) => sum + p.models.filter((m) => selectedIds.has(m.id)).length,
+        0,
+      ),
+    [availablePlan, selectedIds],
+  );
+  const hiddenSelectedCount = Math.max(
+    0,
+    effectivePlan.totalModels - visibleSelectedCount,
   );
 
   const toggleModel = useCallback((modelId: string) => {
@@ -275,7 +301,7 @@ export default function DshGatewayPanel({
                 {loading
                   ? "…"
                   : ready
-                    ? `${selectedResponsesCount}/${availableResponses?.models.length ?? 0}`
+                    ? `${selectedResponsesCount}/${responsesAvailableCount}`
                     : "—"}
               </span>
             </div>
@@ -292,7 +318,7 @@ export default function DshGatewayPanel({
                 {loading
                   ? "…"
                   : ready
-                    ? `${selectedChatCount}/${availableChat?.models.length ?? 0}`
+                    ? `${selectedChatCount}/${chatAvailableCount}`
                     : "—"}
               </span>
             </div>
@@ -368,7 +394,7 @@ export default function DshGatewayPanel({
             {ready && (
               <button
                 type="button"
-                onClick={() => void loadModels(true)}
+                onClick={() => void loadModels()}
                 disabled={loading}
                 className="text-[11px] text-slate-400 hover:text-slate-200 disabled:opacity-40 transition-colors"
               >
@@ -426,7 +452,11 @@ export default function DshGatewayPanel({
                   Show legacy &amp; internal
                   {!includeLegacy && availablePlan.omittedLegacyCount > 0 && (
                     <span className="text-slate-500 font-mono">
-                      (+{availablePlan.omittedLegacyCount})
+                      (+{availablePlan.omittedLegacyCount}
+                      {hiddenSelectedCount > 0
+                        ? `, ${hiddenSelectedCount} selected`
+                        : ""}
+                      )
                     </span>
                   )}
                 </label>

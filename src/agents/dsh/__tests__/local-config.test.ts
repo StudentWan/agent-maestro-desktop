@@ -285,6 +285,73 @@ describe("DSH dynamic setup plan & local config sync", () => {
     ]);
   });
 
+  it("removes a previously synced managed provider when user unchecks all models for that protocol", () => {
+    const dshHome = makeTempDshHome();
+    const cfgPath = path.join(dshHome, "profiles", "desktop", "cordis.patch.yml");
+    fs.writeFileSync(
+      cfgPath,
+      [
+        "- id: llm-pi-ai",
+        "  name: '@deepseek-ai/dsh-llm-pi-ai'",
+        "  config:",
+        "    providers:",
+        "      unrelated-provider:",
+        "        api: openai-completions",
+        "        baseURL: https://example.com/v1",
+        "        models:",
+        "          - id: custom-model",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // First sync writes both Responses and Chat providers
+    const first = syncDshLocalConfig({
+      port: 23337,
+      models: SAMPLE_MODELS,
+      dshHomeDir: dshHome,
+    });
+    expect(first.ok).toBe(true);
+    expect(getDshSyncStatus({ dshHomeDir: dshHome }).configuredProviders).toHaveLength(2);
+
+    // Second sync selects only Responses models — Chat provider must be removed while unrelated stays
+    const second = syncDshLocalConfig({
+      port: 23337,
+      models: SAMPLE_MODELS,
+      selectedModelIds: ["gpt-6.2-sol"],
+      dshHomeDir: dshHome,
+    });
+    expect(second.ok).toBe(true);
+    expect(second.providersUpdated).toEqual([DSH_RESPONSE_PROVIDER_KEY]);
+
+    const parsed = YAML.parse(fs.readFileSync(cfgPath, "utf8")) as Array<{
+      config: { providers: Record<string, unknown> };
+    }>;
+    const providers = parsed[0].config.providers;
+    expect(providers).toHaveProperty("unrelated-provider");
+    expect(providers).toHaveProperty(DSH_RESPONSE_PROVIDER_KEY);
+    expect(providers).not.toHaveProperty(DSH_CHAT_PROVIDER_KEY);
+
+    const status = getDshSyncStatus({ dshHomeDir: dshHome });
+    expect(status.configuredProviders.map((p) => p.key)).toEqual([DSH_RESPONSE_PROVIDER_KEY]);
+  });
+
+  it("preserves an existing malformed .credentials.yaml instead of overwriting it", () => {
+    const dshHome = makeTempDshHome();
+    const credPath = path.join(dshHome, ".credentials.yaml");
+    const brokenCred = "refs: [unterminated\n  DEEPSEEK_API_KEY: secret\n";
+    fs.writeFileSync(credPath, brokenCred, "utf8");
+
+    const res = syncDshLocalConfig({
+      port: 23337,
+      models: SAMPLE_MODELS,
+      dshHomeDir: dshHome,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.credentialCreated).toBe(false);
+    expect(fs.readFileSync(credPath, "utf8")).toBe(brokenCred);
+  });
+
   it("refuses safely when existing cordis.patch.yml has invalid non-list root", () => {
     const dshHome = makeTempDshHome();
     const cfgPath = path.join(dshHome, "profiles", "desktop", "cordis.patch.yml");
