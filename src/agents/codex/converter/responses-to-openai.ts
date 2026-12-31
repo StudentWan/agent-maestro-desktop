@@ -99,6 +99,7 @@ export function convertResponsesToOpenAIWithMapping(
     model: request.model,
     messages,
     stream: request.stream === true,
+    ...(request.stream === true ? { stream_options: { include_usage: true } } : {}),
   };
 
   if (request.max_output_tokens !== undefined) {

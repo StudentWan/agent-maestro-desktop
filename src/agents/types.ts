@@ -36,6 +36,11 @@ export interface AgentModelInfo {
    */
   contextWindow?: number;
   /**
+   * Max output tokens reported by Copilot `/models` capabilities
+   * (`capabilities.limits.max_output_tokens`), if any.
+   */
+  maxOutputTokens?: number;
+  /**
    * Supported reasoning effort levels reported by Copilot `/models`
    * (`capabilities.supports.reasoning_effort`), if any.
    */

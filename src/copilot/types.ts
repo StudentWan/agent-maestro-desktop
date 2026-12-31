@@ -16,6 +16,9 @@ export interface CopilotCompletionRequest {
   model: string;
   messages: CopilotMessage[];
   stream: boolean;
+  stream_options?: {
+    include_usage?: boolean;
+  };
   temperature?: number;
   top_p?: number;
   max_tokens?: number;
@@ -72,6 +75,12 @@ export interface CopilotCompletionResponse {
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
+    prompt_tokens_details?: {
+      cached_tokens?: number;
+    };
+    completion_tokens_details?: {
+      reasoning_tokens?: number;
+    };
   };
 }
 

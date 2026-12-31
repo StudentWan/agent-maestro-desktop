@@ -63,7 +63,10 @@ export class CopilotClient {
   /**
    * Send a non-streaming chat completion request
    */
-  async chatCompletion(request: CopilotCompletionRequest): Promise<CopilotCompletionResponse> {
+  async chatCompletion(
+    request: CopilotCompletionRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<CopilotCompletionResponse> {
     const { token, url } = await resolveChatTarget(this.tokenManager);
     const headers = {
       ...buildCopilotHeaders(token),
@@ -74,6 +77,7 @@ export class CopilotClient {
       method: "POST",
       headers,
       body: JSON.stringify({ ...request, stream: false }),
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
 
     if (!response.ok) {
@@ -91,7 +95,10 @@ export class CopilotClient {
   /**
    * Send a streaming chat completion request, returns a ReadableStream
    */
-  async chatCompletionStream(request: CopilotCompletionRequest): Promise<Response> {
+  async chatCompletionStream(
+    request: CopilotCompletionRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<Response> {
     const { token, url } = await resolveChatTarget(this.tokenManager);
     const headers = {
       ...buildCopilotStreamHeaders(token),
@@ -102,6 +109,7 @@ export class CopilotClient {
       method: "POST",
       headers,
       body: JSON.stringify({ ...request, stream: true }),
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
 
     if (!response.ok) {

@@ -183,9 +183,10 @@ export function createResponsesStreamTransformer(
       };
   let open: OpenBlock | null = null;
 
-  // Map OpenAI tool_call index → our open tool block, so subsequent argument
-  // chunks for the same call land on the same block even if other deltas
-  // arrive between them.
+  // Map OpenAI tool_call index → currently open tool block. Multiple tool calls
+  // may stream interleaved chunks before completion; keep them open in parallel
+  // and finalize all open tool blocks when a non-tool block starts or the
+  // stream terminates.
   const toolBlocksByIndex = new Map<number, Extract<OpenBlock, { kind: "tool" }>>();
 
   let messageStarted = false;
@@ -251,7 +252,7 @@ export function createResponsesStreamTransformer(
       id: itemId,
       type: "message",
       role: "assistant",
-      status: "completed",
+      status: "in_progress",
       content: [],
     };
     // Snapshot mutation: reflect the new in-flight item.
@@ -267,6 +268,7 @@ export function createResponsesStreamTransformer(
     intro += formatSSE({
       type: "response.content_part.added",
       sequence_number: nextSeq(),
+      item_id: itemId,
       output_index: outputIndex,
       content_index: 0,
       part: { type: "output_text", text: "" },
@@ -314,13 +316,62 @@ export function createResponsesStreamTransformer(
     return { intro, block };
   }
 
+  function closeToolBlock(toolBlock: Extract<OpenBlock, { kind: "tool" }>): string {
+    let out = "";
+    out += formatSSE({
+      type: "response.function_call_arguments.done",
+      sequence_number: nextSeq(),
+      item_id: toolBlock.itemId,
+      output_index: toolBlock.outputIndex,
+      arguments: toolBlock.accumulatedArgs,
+    });
+    const idx = toolBlock.outputIndex;
+    const finalItem: ResponsesOutputItem = {
+      id: toolBlock.itemId,
+      type: "function_call",
+      call_id: toolBlock.callId,
+      name: toolBlock.name,
+      ...(toolBlock.namespace ? { namespace: toolBlock.namespace } : {}),
+      arguments: toolBlock.accumulatedArgs,
+      status: "completed",
+    };
+    responseSnapshot.output[idx] = finalItem;
+    out += formatSSE({
+      type: "response.output_item.done",
+      sequence_number: nextSeq(),
+      output_index: idx,
+      item: finalItem,
+    });
+    toolBlocksByIndex.delete(toolBlock.toolIndex);
+    return out;
+  }
+
+  function closeAllToolBlocks(): string {
+    if (toolBlocksByIndex.size === 0) return "";
+    let out = "";
+    const ordered = Array.from(toolBlocksByIndex.values()).sort(
+      (a, b) => a.outputIndex - b.outputIndex,
+    );
+    for (const toolBlock of ordered) {
+      out += closeToolBlock(toolBlock);
+    }
+    if (open?.kind === "tool") {
+      open = null;
+    }
+    return out;
+  }
+
   function closeBlock(): string {
+    if (toolBlocksByIndex.size > 0 && (!open || open.kind === "tool")) {
+      return closeAllToolBlocks();
+    }
     if (!open) return "";
     let out = "";
     if (open.kind === "text") {
       out += formatSSE({
         type: "response.content_part.done",
         sequence_number: nextSeq(),
+        item_id: open.itemId,
         output_index: open.outputIndex,
         content_index: open.contentIndex,
         part: { type: "output_text", text: open.accumulated },
@@ -372,30 +423,7 @@ export function createResponsesStreamTransformer(
         item: finalItem,
       });
     } else {
-      out += formatSSE({
-        type: "response.function_call_arguments.done",
-        sequence_number: nextSeq(),
-        output_index: open.outputIndex,
-        arguments: open.accumulatedArgs,
-      });
-      const idx = open.outputIndex;
-      const finalItem: ResponsesOutputItem = {
-        id: open.itemId,
-        type: "function_call",
-        call_id: open.callId,
-        name: open.name,
-        ...(open.namespace ? { namespace: open.namespace } : {}),
-        arguments: open.accumulatedArgs,
-        status: "completed",
-      };
-      responseSnapshot.output[idx] = finalItem;
-      out += formatSSE({
-        type: "response.output_item.done",
-        sequence_number: nextSeq(),
-        output_index: idx,
-        item: finalItem,
-      });
-      toolBlocksByIndex.delete(open.toolIndex);
+      return closeAllToolBlocks();
     }
     open = null;
     return out;
@@ -404,16 +432,32 @@ export function createResponsesStreamTransformer(
   function emitCompletion(): string {
     let out = "";
     out += closeBlock();
-    responseSnapshot.status = "completed";
     if (usage) {
       streamState.usage = usage;
       responseSnapshot.usage = usage;
     }
-    out += formatSSE({
-      type: "response.completed",
-      sequence_number: nextSeq(),
-      response: cloneSnapshot(),
-    });
+    const incompleteReason =
+      finishReason === "length"
+        ? ("max_output_tokens" as const)
+        : finishReason === "content_filter"
+          ? ("content_filter" as const)
+          : null;
+    if (incompleteReason) {
+      responseSnapshot.status = "incomplete";
+      responseSnapshot.incomplete_details = { reason: incompleteReason };
+      out += formatSSE({
+        type: "response.incomplete",
+        sequence_number: nextSeq(),
+        response: cloneSnapshot(),
+      });
+    } else {
+      responseSnapshot.status = "completed";
+      out += formatSSE({
+        type: "response.completed",
+        sequence_number: nextSeq(),
+        response: cloneSnapshot(),
+      });
+    }
     completed = true;
     return out;
   }
@@ -485,6 +529,7 @@ export function createResponsesStreamTransformer(
       out += formatSSE({
         type: "response.output_text.delta",
         sequence_number: nextSeq(),
+        item_id: open.itemId,
         output_index: open.outputIndex,
         content_index: open.contentIndex,
         delta: effectiveText,
@@ -496,6 +541,7 @@ export function createResponsesStreamTransformer(
     return formatSSE({
       type: "response.output_text.delta",
       sequence_number: nextSeq(),
+      item_id: open.itemId,
       output_index: open.outputIndex,
       content_index: open.contentIndex,
       delta: effectiveText,
@@ -511,15 +557,11 @@ export function createResponsesStreamTransformer(
     let block = toolBlocksByIndex.get(index) ?? null;
 
     if (!block) {
-      // First chunk for this tool call → open a new function_call item.
-      // Close any previously open block first (Codex CLI requires items to
-      // close before the next one opens).
+      // First chunk for this tool call → close any non-tool block (text /
+      // reasoning) before opening a new function_call item. Keep existing
+      // open tool blocks alive so interleaved multi-tool argument deltas stay
+      // attached to their original output_index & call_id.
       if (open && open.kind !== "tool") {
-        out += closeBlock();
-      } else if (open?.kind === "tool" && open.outputIndex !== -1) {
-        // A different tool call is already open — close it before starting
-        // the new one. (Copilot streams tool calls one at a time today, but
-        // be defensive.)
         out += closeBlock();
       }
       const outputIndex = ++streamState.outputIndex;
@@ -549,7 +591,7 @@ export function createResponsesStreamTransformer(
         name: resolved.name,
         ...(resolved.namespace ? { namespace: resolved.namespace } : {}),
         arguments: "",
-        status: "completed",
+        status: "in_progress",
       };
       responseSnapshot.output.push(item);
 
@@ -559,10 +601,10 @@ export function createResponsesStreamTransformer(
         output_index: outputIndex,
         item,
       });
-    } else if (open !== block) {
-      // The matching block exists but isn't currently the "open" cursor —
-      // close whatever's on top first so output items don't interleave.
-      if (open) out += closeBlock();
+    } else if (open && open.kind !== "tool") {
+      out += closeBlock();
+      open = block;
+    } else {
       open = block;
     }
 
@@ -589,6 +631,7 @@ export function createResponsesStreamTransformer(
       out += formatSSE({
         type: "response.function_call_arguments.delta",
         sequence_number: nextSeq(),
+        item_id: block.itemId,
         output_index: block.outputIndex,
         delta: delta.function.arguments,
       });
@@ -670,6 +713,9 @@ export function createResponsesStreamTransformer(
             prompt_tokens?: number;
             completion_tokens?: number;
             total_tokens?: number;
+            prompt_tokens_details?: {
+              cached_tokens?: number;
+            };
             completion_tokens_details?: {
               reasoning_tokens?: number;
             };
@@ -680,12 +726,16 @@ export function createResponsesStreamTransformer(
         if (!streamState.sentInitial) out += emitInitial();
 
         if (chunk.usage) {
+          const cachedTokens = chunk.usage.prompt_tokens_details?.cached_tokens;
           const reasoningTokens =
             chunk.usage.completion_tokens_details?.reasoning_tokens;
           usage = {
             input_tokens: chunk.usage.prompt_tokens ?? 0,
             output_tokens: chunk.usage.completion_tokens ?? 0,
             total_tokens: chunk.usage.total_tokens,
+            ...(typeof cachedTokens === "number"
+              ? { input_tokens_details: { cached_tokens: cachedTokens } }
+              : {}),
             ...(typeof reasoningTokens === "number"
               ? { output_tokens_details: { reasoning_tokens: reasoningTokens } }
               : {}),

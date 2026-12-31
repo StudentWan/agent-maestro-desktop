@@ -30,6 +30,7 @@ export interface CopilotModelEntry {
        * Field name mirrors what Copilot's `/models` endpoint returns.
        */
       max_prompt_tokens?: number;
+      max_output_tokens?: number;
     };
   };
 }
@@ -118,6 +119,7 @@ export async function fetchAvailableCodexModels(
         id: m.id,
         name: m.name || m.id,
         contextWindow: m.capabilities?.limits?.max_prompt_tokens,
+        maxOutputTokens: m.capabilities?.limits?.max_output_tokens,
         reasoningEfforts,
       };
     });

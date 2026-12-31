@@ -594,7 +594,7 @@ describe("codex responses route", () => {
       { type: "function_call", call_id: "call_lookup", name: "lookup", arguments: "{}" },
     ]);
     expect(completed?.response.usage.output_tokens_details.reasoning_tokens).toBe(4);
-    expect(chatCompletionStream.mock.calls[1]).toEqual(chatCompletionStream.mock.calls[0]);
+    expect(chatCompletionStream.mock.calls[1]?.[0]).toEqual(chatCompletionStream.mock.calls[0]?.[0]);
   });
 
   it("retries streaming ChatCompletions without forcing tool_choice=required for Gemini when first attempt emits an empty completion", async () => {
@@ -2338,5 +2338,98 @@ describe("codex responses route", () => {
     expect(sent).toContain(compactJpg);
     expect(sent).not.toContain(hugePng);
     expect(sent).not.toContain("Earlier image omitted");
+  });
+
+  it("propagates client AbortSignal to native /responses and ChatCompletions streams", async () => {
+    const createResponseStream = vi.fn().mockImplementation(async (_body, opts?: { signal?: AbortSignal }) => {
+      expect(opts?.signal).toBeInstanceOf(AbortSignal);
+      const encoder = new TextEncoder();
+      return {
+        response: {
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'event: response.completed\ndata: {"type":"response.completed","sequence_number":0,"response":{"id":"resp_1","usage":{"input_tokens":42,"output_tokens":9}}}\n\n',
+                ),
+              );
+              controller.close();
+            },
+          }),
+        } as unknown as Response,
+      };
+    });
+
+    const logged: Array<Record<string, unknown>> = [];
+    const app = new Hono();
+    app.use("*", createRequestLogger((entry) => logged.push(entry as unknown as Record<string, unknown>)));
+    registerResponsesRoute(app, () => makeClient({ createResponseStream }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5.5", input: "hi", stream: true }),
+    });
+    expect(res.status).toBe(200);
+    await res.text();
+    expect(createResponseStream).toHaveBeenCalledTimes(1);
+    const latest = logged[logged.length - 1];
+    expect(latest?.inputTokens).toBe(42);
+    expect(latest?.outputTokens).toBe(9);
+  });
+
+  it("emits response.failed when native /responses stream errors mid-stream", async () => {
+    const encoder = new TextEncoder();
+    let readCount = 0;
+    const upstream = {
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          readCount++;
+          if (readCount === 1) {
+            controller.enqueue(
+              encoder.encode(
+                'event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"id":"resp_mid"}}\n\n',
+              ),
+            );
+          } else {
+            controller.error(new Error("socket closed"));
+          }
+        },
+      }),
+    } as unknown as Response;
+
+    const createResponseStream = vi.fn().mockResolvedValue({ response: upstream });
+    const app = new Hono();
+    registerResponsesRoute(app, () => makeClient({ createResponseStream }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5.5", input: "hi", stream: true }),
+    });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain('"type":"response.failed"');
+    expect(text).toContain('"code":"upstream_stream_interrupted"');
+    expect(text).toContain('"id":"resp_mid"');
+  });
+
+  it("does NOT misclassify plain max_tokens parameter validation errors as context_length_exceeded", async () => {
+    const app = new Hono();
+    const createResponse = vi.fn().mockRejectedValue(
+      new CopilotUpstreamError(
+        "Copilot Responses API error (400)",
+        400,
+        '{"error":{"message":"Invalid value for max_tokens: must be >= 1","code":"invalid_value"}}',
+      ),
+    );
+    registerResponsesRoute(app, () => makeClient({ createResponse }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5.5", input: "hi" }),
+    });
+    expect(res.status).toBe(502);
   });
 });

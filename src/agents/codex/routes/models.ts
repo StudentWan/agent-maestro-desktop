@@ -61,6 +61,13 @@ export function registerCodexModelsRoute(
           object: "model",
           created,
           owned_by: "openai",
+          ...(m.name && m.name !== m.id ? { display_name: m.name } : {}),
+          ...(typeof m.contextWindow === "number" && m.contextWindow > 0
+            ? { context_window: m.contextWindow }
+            : {}),
+          ...(typeof m.maxOutputTokens === "number" && m.maxOutputTokens > 0
+            ? { max_output_tokens: m.maxOutputTokens }
+            : {}),
         })),
       });
     } catch (error) {
