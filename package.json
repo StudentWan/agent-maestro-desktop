@@ -2,8 +2,8 @@
   "type": "module",
   "name": "agent-maestro-desktop",
   "productName": "Agent Maestro Desktop",
-  "version": "1.0.0",
-  "description": "Desktop app that proxies Anthropic API requests through GitHub Copilot, inspired by agent-maestro",
+  "version": "1.5.1",
+  "description": "Desktop proxy routing Claude Code, Codex CLI, and DeepSeek Harness through GitHub Copilot",
   "author": "StudentWan",
   "main": ".vite/build/index.js",
   "scripts": {
@@ -43,6 +43,7 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "smol-toml": "^1.6.1",
-    "uuid": "^11.0.0"
+    "uuid": "^11.0.0",
+    "yaml": "^2.9.1"
   }
 }

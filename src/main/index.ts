@@ -153,10 +153,10 @@ function createWindow(): void {
   const icon = nativeImage.createFromPath(iconPath);
 
   mainWindow = new BrowserWindow({
-    width: 800,
-    height: 600,
-    minWidth: 600,
-    minHeight: 400,
+    width: 960,
+    height: 680,
+    minWidth: 640,
+    minHeight: 440,
     show: true,
     title: "Agent Maestro Desktop",
     icon: icon.isEmpty() ? undefined : icon,

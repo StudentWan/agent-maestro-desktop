@@ -141,13 +141,19 @@ export interface ResponsesResponse {
   id: string;
   object: "response";
   created_at: number;
-  status: "completed" | "in_progress" | "failed";
+  status: "completed" | "in_progress" | "incomplete" | "failed";
+  incomplete_details?: {
+    reason: "max_output_tokens" | "content_filter" | "context_length_exceeded";
+  } | null;
   model: string;
   output: ResponsesOutputItem[];
   usage?: {
     input_tokens: number;
     output_tokens: number;
     total_tokens?: number;
+    input_tokens_details?: {
+      cached_tokens?: number;
+    };
     output_tokens_details?: {
       reasoning_tokens?: number;
     };
@@ -162,7 +168,7 @@ export type ResponsesOutputItem =
       id: string;
       type: "message";
       role: "assistant";
-      status: "completed";
+      status: "in_progress" | "completed";
       content: Array<{ type: "output_text"; text: string }>;
     }
   | {
@@ -172,7 +178,7 @@ export type ResponsesOutputItem =
       name: string;
       namespace?: string;
       arguments: string;
-      status: "completed";
+      status: "in_progress" | "completed";
     }
   | {
       id: string;
@@ -207,6 +213,7 @@ export type ResponsesStreamEvent =
   | {
       type: "response.content_part.added";
       sequence_number: number;
+      item_id?: string;
       output_index: number;
       content_index: number;
       part: { type: "output_text"; text: "" };
@@ -214,6 +221,7 @@ export type ResponsesStreamEvent =
   | {
       type: "response.output_text.delta";
       sequence_number: number;
+      item_id?: string;
       output_index: number;
       content_index: number;
       delta: string;
@@ -221,6 +229,7 @@ export type ResponsesStreamEvent =
   | {
       type: "response.content_part.done";
       sequence_number: number;
+      item_id?: string;
       output_index: number;
       content_index: number;
       part: { type: "output_text"; text: string };
@@ -266,17 +275,24 @@ export type ResponsesStreamEvent =
   | {
       type: "response.function_call_arguments.delta";
       sequence_number: number;
+      item_id?: string;
       output_index: number;
       delta: string;
     }
   | {
       type: "response.function_call_arguments.done";
       sequence_number: number;
+      item_id?: string;
       output_index: number;
       arguments: string;
     }
   | {
       type: "response.completed";
+      sequence_number: number;
+      response: ResponsesResponse;
+    }
+  | {
+      type: "response.incomplete";
       sequence_number: number;
       response: ResponsesResponse;
     }

@@ -102,6 +102,16 @@ const api = {
       return () => ipcRenderer.removeListener("codespace:connection-error", listener);
     },
   },
+
+  // DeepSeek Harness explicit manual config sync (never runs automatically)
+  dsh: {
+    listModels: () =>
+      ipcRenderer.invoke("dsh:list-models" satisfies IpcChannels),
+    getSyncStatus: () =>
+      ipcRenderer.invoke("dsh:get-sync-status" satisfies IpcChannels),
+    syncConfig: (options?: { includeLegacy?: boolean; selectedModelIds?: string[] }) =>
+      ipcRenderer.invoke("dsh:sync-config" satisfies IpcChannels, options),
+  },
 };
 
 export type CopilotBridgeAPI = typeof api;

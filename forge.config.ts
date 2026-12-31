@@ -50,6 +50,12 @@ const config: ForgeConfig = {
       // shortcut creation finds the binary.
       exe: "Agent Maestro Desktop.exe",
       setupIcon: "assets/icons/icon.ico",
+      // electron-winstaller calls its vendored rcedit to stamp the app
+      // icon onto the copied Squirrel.exe before releasifying. On current
+      // Windows builds that PE update can fail with "Unable to commit
+      // changes" even though the final Setup.exe resources are updated
+      // fine. Skip only this intermediate update-icon step.
+      skipUpdateIcon: true,
       // setupExe controls the user-facing installer filename. Without this
       // it defaults to `<name>-<version> Setup.exe` which uses the NuGet
       // id (no spaces); we want the friendly name in the download.

@@ -1,189 +1,414 @@
-import React, { useState, useMemo, useCallback } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type { RequestLogEntry } from "../../shared/types";
+import {
+  classifyRequestClient,
+  filterRequestLogs,
+  formatCacheRate,
+  formatDuration,
+  formatErrorBody,
+  formatTokenPair,
+  isHealthProbe,
+  type LogFilter,
+  type RequestClientKind,
+} from "../utils/ui-helpers";
+import CopyButton from "./CopyButton";
 
 const PAGE_SIZE = 20;
 
 interface Props {
   logs: RequestLogEntry[];
+  onClear?: () => void;
 }
 
-function hasDetails(log: RequestLogEntry): boolean {
-  return Boolean(log.upstreamError) || Boolean(log.error);
-}
+const CLIENT_BADGE_STYLES: Record<
+  RequestClientKind,
+  { label: string; className: string }
+> = {
+  dsh: {
+    label: "DSH",
+    className: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
+  },
+  codex: {
+    label: "Codex",
+    className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  },
+  claude: {
+    label: "Claude",
+    className: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  },
+  system: {
+    label: "System",
+    className: "bg-slate-700/60 text-slate-300 border-slate-600/60",
+  },
+};
 
-export default function RequestLog({ logs }: Props) {
+export default function RequestLog({ logs, onClear }: Props) {
+  const [filter, setFilter] = useState<LogFilter>("all");
+  const [hideHealth, setHideHealth] = useState(true);
   const [currentPage, setCurrentPage] = useState(1);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
 
-  const totalPages = Math.max(1, Math.ceil(logs.length / PAGE_SIZE));
+  const counts = useMemo(() => {
+    let all = 0;
+    let dsh = 0;
+    let codex = 0;
+    let claude = 0;
+    let errors = 0;
+    let health = 0;
 
-  // Clamp current page if logs shrink
+    for (const log of logs) {
+      if (isHealthProbe(log.path)) {
+        health++;
+        if (hideHealth) continue;
+      }
+      all++;
+      const kind = classifyRequestClient(log.path);
+      if (kind === "dsh") dsh++;
+      else if (kind === "codex") codex++;
+      else if (kind === "claude") claude++;
+      if (log.status >= 400 || log.error || log.upstreamError) {
+        errors++;
+      }
+    }
+    return { all, dsh, codex, claude, errors, health };
+  }, [logs, hideHealth]);
+
+  const filteredLogs = useMemo(
+    () => filterRequestLogs(logs, filter, hideHealth),
+    [logs, filter, hideHealth],
+  );
+
+  const totalPages = Math.max(1, Math.ceil(filteredLogs.length / PAGE_SIZE));
   const safePage = Math.min(currentPage, totalPages);
-  if (safePage !== currentPage) {
-    setCurrentPage(safePage);
-  }
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
 
   const pagedLogs = useMemo(() => {
     const start = (safePage - 1) * PAGE_SIZE;
-    return logs.slice(start, start + PAGE_SIZE);
-  }, [logs, safePage]);
+    return filteredLogs.slice(start, start + PAGE_SIZE);
+  }, [filteredLogs, safePage]);
 
   const toggleExpanded = useCallback((id: string) => {
     setExpandedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
   }, []);
 
-  const copyBody = useCallback((body: string) => {
-    void navigator.clipboard?.writeText(body);
+  const handleFilterChange = useCallback((next: LogFilter) => {
+    setFilter(next);
+    setCurrentPage(1);
   }, []);
 
-  if (logs.length === 0) {
-    return (
-      <div className="bg-gray-800 rounded-lg p-4 border border-gray-700">
-        <h2 className="text-lg font-semibold mb-3">Request Log</h2>
-        <p className="text-sm text-gray-500">No requests yet</p>
-      </div>
-    );
-  }
+  const filterPills: Array<{ id: LogFilter; label: string; count: number; tone?: "rose" }> = [
+    { id: "all", label: "All", count: counts.all },
+    { id: "codex", label: "Codex", count: counts.codex },
+    { id: "claude", label: "Claude", count: counts.claude },
+    { id: "dsh", label: "DSH", count: counts.dsh },
+    { id: "errors", label: "Errors", count: counts.errors, tone: "rose" },
+  ];
 
   return (
-    <div className="bg-gray-800 rounded-lg p-4 border border-gray-700">
-      <h2 className="text-lg font-semibold mb-3">
-        Request Log ({logs.length})
-      </h2>
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="text-gray-400 border-b border-gray-700">
-              <th className="text-left py-2 pr-4 w-6"></th>
-              <th className="text-left py-2 pr-4">Time</th>
-              <th className="text-left py-2 pr-4">Model / Request</th>
-              <th className="text-left py-2 pr-4">Thinking</th>
-              <th className="text-left py-2 pr-4">Status</th>
-              <th className="text-left py-2 pr-4">Duration</th>
-              <th className="text-left py-2 pr-4">Stream</th>
-            </tr>
-          </thead>
-          <tbody>
-            {pagedLogs.map((log) => {
-              const expandable = hasDetails(log);
-              const expanded = expandable && expandedIds.has(log.id);
+    <section className="bg-slate-900 rounded-xl p-4 border border-slate-800 space-y-3">
+      {/* Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <h2 className="text-sm font-semibold text-slate-100">
+            Request Log
+          </h2>
+          <div className="flex items-center bg-slate-950/70 p-0.5 rounded-lg border border-slate-800">
+            {filterPills.map((pill) => {
+              const active = filter === pill.id;
               return (
-                <React.Fragment key={log.id}>
-                  <tr
-                    className={`border-b border-gray-700/50 ${
-                      expandable ? "cursor-pointer hover:bg-gray-700/30" : ""
-                    }`}
-                    onClick={expandable ? () => toggleExpanded(log.id) : undefined}
-                  >
-                    <td className="py-2 pr-4 text-xs text-gray-500 select-none">
-                      {expandable ? (expanded ? "▼" : "▶") : ""}
-                    </td>
-                    <td className="py-2 pr-4 font-mono text-xs">
-                      {new Date(log.timestamp).toLocaleTimeString()}
-                    </td>
-                    <td className="py-2 pr-4 font-mono text-xs">{log.model}</td>
-                    <td className="py-2 pr-4 font-mono text-xs">{log.thinkingLevel ?? "-"}</td>
-                    <td className="py-2 pr-4">
-                      <span
-                        className={`text-xs font-mono ${
-                          log.status < 400 ? "text-green-400" : "text-red-400"
-                        }`}
-                      >
-                        {log.status}
-                      </span>
-                    </td>
-                    <td className="py-2 pr-4 font-mono text-xs">
-                      {log.durationMs}ms
-                    </td>
-                    <td className="py-2 pr-4 text-xs">
-                      {log.stream ? "Yes" : "No"}
-                    </td>
-                  </tr>
-                  {expanded && (
-                    <tr className="border-b border-gray-700/50 bg-gray-900/40">
-                      <td colSpan={7} className="py-3 px-4">
-                        <ErrorDetails log={log} onCopy={copyBody} />
-                      </td>
-                    </tr>
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => handleFilterChange(pill.id)}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors flex items-center gap-1 ${
+                    active
+                      ? "bg-slate-800 text-slate-100"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <span>{pill.label}</span>
+                  {pill.count > 0 && (
+                    <span
+                      className={`font-mono text-[10px] ${
+                        pill.tone === "rose"
+                          ? "text-rose-400"
+                          : active
+                            ? "text-slate-300"
+                            : "text-slate-500"
+                      }`}
+                    >
+                      {pill.count}
+                    </span>
                   )}
-                </React.Fragment>
+                </button>
               );
             })}
-          </tbody>
-        </table>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <label className="text-[11px] text-slate-400 flex items-center gap-1.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={hideHealth}
+              onChange={(e) => {
+                setHideHealth(e.target.checked);
+                setCurrentPage(1);
+              }}
+              className="accent-blue-500 rounded"
+            />
+            Hide /health
+            {hideHealth && counts.health > 0 && (
+              <span className="text-slate-500 font-mono">({counts.health})</span>
+            )}
+          </label>
+          {onClear && logs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setExpandedIds(new Set());
+                setCurrentPage(1);
+                onClear();
+              }}
+              className="px-2 py-1 text-[11px] text-slate-400 hover:text-slate-200 bg-slate-800/80 hover:bg-slate-700/80 rounded border border-slate-700/70 transition-colors"
+            >
+              Clear
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Pagination controls */}
-      {totalPages > 1 && (
-        <div className="flex items-center justify-between mt-3 pt-3 border-t border-gray-700">
-          <button
-            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-            disabled={safePage <= 1}
-            className="px-3 py-1 text-xs bg-gray-700 hover:bg-gray-600 disabled:opacity-40 disabled:cursor-not-allowed rounded transition-colors"
-          >
-            Previous
-          </button>
-          <span className="text-xs text-gray-400">
-            Page {safePage} / {totalPages}
-          </span>
-          <button
-            onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-            disabled={safePage >= totalPages}
-            className="px-3 py-1 text-xs bg-gray-700 hover:bg-gray-600 disabled:opacity-40 disabled:cursor-not-allowed rounded transition-colors"
-          >
-            Next
-          </button>
+      {/* Empty state */}
+      {filteredLogs.length === 0 ? (
+        <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-lg">
+          {logs.length === 0
+            ? "No requests recorded yet — traffic from DSH, Codex, or Claude will appear here live."
+            : "No requests match the current filter."}
         </div>
+      ) : (
+        <>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-slate-400 border-b border-slate-800 text-[11px]">
+                  <th className="text-left py-2 pr-2 w-5"></th>
+                  <th className="text-left py-2 pr-3">Time</th>
+                  <th className="text-left py-2 pr-3">Client</th>
+                  <th className="text-left py-2 pr-3">Model / Route</th>
+                  <th className="text-left py-2 pr-3">Tokens</th>
+                  <th className="text-left py-2 pr-3">Thinking</th>
+                  <th className="text-left py-2 pr-3">Status</th>
+                  <th className="text-right py-2">Duration</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pagedLogs.map((log) => {
+                  const clientKind = classifyRequestClient(log.path);
+                  const badge = CLIENT_BADGE_STYLES[clientKind];
+                  const isError =
+                    log.status >= 400 ||
+                    Boolean(log.error) ||
+                    Boolean(log.upstreamError);
+                  const expanded = expandedIds.has(log.id);
+                  const statusTone =
+                    log.status < 400 && !log.error
+                      ? "text-emerald-400"
+                      : log.status === 429
+                        ? "text-amber-300"
+                        : "text-rose-400";
+                  const cacheRate = formatCacheRate(log.inputTokens, log.cachedTokens);
+
+                  return (
+                    <React.Fragment key={log.id}>
+                      <tr
+                        className={`border-b border-slate-800/70 cursor-pointer transition-colors ${
+                          isError
+                            ? "hover:bg-rose-950/25 bg-rose-950/10"
+                            : "hover:bg-slate-800/40"
+                        }`}
+                        onClick={() => toggleExpanded(log.id)}
+                      >
+                        <td className="py-2 pr-2 text-[10px] text-slate-500 select-none">
+                          {expanded ? "▾" : "▸"}
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-slate-400 whitespace-nowrap">
+                          {new Date(log.timestamp).toLocaleTimeString()}
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap">
+                          <span
+                            title={`${log.method} ${log.path}`}
+                            className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium border ${badge.className}`}
+                          >
+                            {badge.label}
+                          </span>
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-slate-200 max-w-[220px] truncate">
+                          <span title={`${log.method} ${log.path}`}>
+                            {log.model}
+                          </span>
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-slate-300 whitespace-nowrap">
+                          <span>{formatTokenPair(log.inputTokens, log.outputTokens)}</span>
+                          {cacheRate && (
+                            <span
+                              title={`${log.cachedTokens?.toLocaleString()} cached prompt tokens (${cacheRate} hit)`}
+                              className="ml-1.5 px-1 py-0.2 rounded text-[10px] bg-emerald-500/10 text-emerald-300/90 border border-emerald-500/25"
+                            >
+                              {cacheRate}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap">
+                          {log.thinkingLevel ? (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">
+                              {log.thinkingLevel}
+                            </span>
+                          ) : (
+                            <span className="text-slate-600">-</span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap">
+                          <span className={`font-mono font-medium ${statusTone}`}>
+                            {log.status}
+                          </span>
+                          {log.stream && (
+                            <span className="ml-1.5 text-[10px] font-mono text-slate-500">
+                              SSE
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 font-mono text-slate-300 text-right whitespace-nowrap">
+                          {formatDuration(log.durationMs)}
+                        </td>
+                      </tr>
+                      {expanded && (
+                        <tr className="border-b border-slate-800 bg-slate-950/70">
+                          <td colSpan={8} className="py-3 px-4">
+                            <RowDetails log={log} />
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                disabled={safePage <= 1}
+                className="px-2.5 py-1 text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed rounded transition-colors"
+              >
+                Previous
+              </button>
+              <span className="text-xs text-slate-400 font-mono">
+                Page {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                disabled={safePage >= totalPages}
+                className="px-2.5 py-1 text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed rounded transition-colors"
+              >
+                Next
+              </button>
+            </div>
+          )}
+        </>
       )}
-    </div>
+    </section>
   );
 }
 
-interface ErrorDetailsProps {
-  log: RequestLogEntry;
-  onCopy: (body: string) => void;
-}
-
-function ErrorDetails({ log, onCopy }: ErrorDetailsProps) {
+function RowDetails({ log }: { log: RequestLogEntry }) {
   const upstream = log.upstreamError;
   return (
-    <div className="space-y-2">
+    <div className="space-y-2.5 text-xs">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-400 font-mono">
+        <span>
+          <span className="text-slate-500">Route:</span>{" "}
+          <span className="text-slate-200">
+            {log.method} {log.path}
+          </span>
+        </span>
+        <span>
+          <span className="text-slate-500">Mode:</span>{" "}
+          <span className="text-slate-200">
+            {log.stream ? "SSE stream" : "JSON"}
+          </span>
+        </span>
+        {log.inputTokens !== undefined && (
+          <span>
+            <span className="text-slate-500">In:</span>{" "}
+            <span className="text-slate-200">{log.inputTokens.toLocaleString()}</span>
+          </span>
+        )}
+        {log.outputTokens !== undefined && (
+          <span>
+            <span className="text-slate-500">Out:</span>{" "}
+            <span className="text-slate-200">{log.outputTokens.toLocaleString()}</span>
+          </span>
+        )}
+        {log.cachedTokens !== undefined && log.cachedTokens > 0 && (
+          <span>
+            <span className="text-slate-500">Cached:</span>{" "}
+            <span className="text-emerald-300">
+              {log.cachedTokens.toLocaleString()}
+              {formatCacheRate(log.inputTokens, log.cachedTokens)
+                ? ` (${formatCacheRate(log.inputTokens, log.cachedTokens)})`
+                : ""}
+            </span>
+          </span>
+        )}
+        {log.reasoningTokens !== undefined && log.reasoningTokens > 0 && (
+          <span>
+            <span className="text-slate-500">Reasoning:</span>{" "}
+            <span className="text-indigo-300">
+              {log.reasoningTokens.toLocaleString()}
+            </span>
+          </span>
+        )}
+      </div>
+
       {upstream && (
-        <>
+        <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-3">
-            <div className="text-xs text-gray-400">
-              Upstream HTTP <span className="font-mono text-red-400">{upstream.status}</span>
+            <div className="text-[11px] text-slate-400">
+              Upstream HTTP{" "}
+              <span className="font-mono text-rose-400">{upstream.status}</span>
             </div>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onCopy(upstream.body);
-              }}
-              className="px-2 py-0.5 text-xs bg-gray-700 hover:bg-gray-600 rounded transition-colors"
-            >
-              Copy body
-            </button>
+            <CopyButton text={upstream.body} label="Copy body" />
           </div>
-          <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-all text-xs font-mono bg-gray-950/60 border border-gray-700 rounded p-2 text-gray-200">
-            {upstream.body || "(empty body)"}
+          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all text-[11px] font-mono bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-slate-200">
+            {formatErrorBody(upstream.body)}
           </pre>
-        </>
+        </div>
       )}
+
       {!upstream && log.error && (
-        <>
-          <div className="text-xs text-gray-400">Error</div>
-          <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-all text-xs font-mono bg-gray-950/60 border border-gray-700 rounded p-2 text-gray-200">
-            {log.error}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="text-[11px] text-rose-300">Error</div>
+            <CopyButton text={log.error} label="Copy error" />
+          </div>
+          <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all text-[11px] font-mono bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-rose-200">
+            {formatErrorBody(log.error)}
           </pre>
-        </>
+        </div>
       )}
     </div>
   );

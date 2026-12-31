@@ -102,6 +102,14 @@ function isReasoningEffortRejectedError(error: unknown): boolean {
   return text.includes("reasoning_effort");
 }
 
+function isStreamOptionsRejectedError(error: unknown): boolean {
+  if (!(error instanceof CopilotUpstreamError) || error.status !== 400) {
+    return false;
+  }
+  const text = `${error.message}\n${error.body}`.toLowerCase();
+  return text.includes("stream_options") || text.includes("include_usage");
+}
+
 const GEMINI_MODEL_RE = /^(google\/)?gemini-/i;
 
 function buildChatFallbackAttempts(
@@ -153,7 +161,8 @@ function isSubstantiveTransformedChunk(chunk: string): boolean {
   return (
     chunk.includes('"type":"response.output_text.delta"') ||
     chunk.includes('"type":"function_call"') ||
-    chunk.includes('"type":"response.completed"')
+    chunk.includes('"type":"response.completed"') ||
+    chunk.includes('"type":"response.incomplete"')
   );
 }
 
@@ -211,9 +220,9 @@ export function registerResponsesRoute(
       );
     }
 
-    let requestBody: ResponsesRequest;
+    let parsedBody: unknown;
     try {
-      requestBody = (await c.req.json()) as ResponsesRequest;
+      parsedBody = await c.req.json();
     } catch {
       return c.json(
         {
@@ -221,6 +230,37 @@ export function registerResponsesRoute(
             type: "invalid_request_error",
             code: "invalid_json",
             message: "Invalid JSON in request body",
+          },
+        },
+        400,
+      );
+    }
+
+    if (
+      parsedBody === null ||
+      typeof parsedBody !== "object" ||
+      Array.isArray(parsedBody)
+    ) {
+      return c.json(
+        {
+          error: {
+            type: "invalid_request_error",
+            code: "invalid_json_object",
+            message: "Request body must be a JSON object",
+          },
+        },
+        400,
+      );
+    }
+
+    let requestBody = parsedBody as ResponsesRequest;
+    if (typeof requestBody.model !== "string" || !requestBody.model.trim()) {
+      return c.json(
+        {
+          error: {
+            type: "invalid_request_error",
+            code: "missing_model",
+            message: "Field `model` is required",
           },
         },
         400,
@@ -282,30 +322,58 @@ export function registerResponsesRoute(
       const { request: baseRequest, toolNameMapping } =
         convertResponsesToOpenAIWithMapping(requestBody, { reasoningEffort });
       const attempts = buildChatFallbackAttempts(baseRequest, originalModel);
+      const abortController = new AbortController();
+      const reqSignal = c.req.raw.signal;
+      const onRequestAbort = () => abortController.abort();
+      if (reqSignal) {
+        if (reqSignal.aborted) {
+          abortController.abort();
+        } else {
+          reqSignal.addEventListener("abort", onRequestAbort, { once: true });
+        }
+      }
 
       const openStreamWithReasoningFallback = async (
         req: CopilotCompletionRequest,
       ): Promise<Response> => {
-        try {
-          return await chatClient.chatCompletionStream(req);
-        } catch (error) {
-          if (req.reasoning_effort && isReasoningEffortRejectedError(error)) {
-            const { reasoning_effort: _, ...withoutEffort } = req;
-            return await chatClient.chatCompletionStream(withoutEffort);
+        let currentReq = req;
+        for (let retry = 0; retry < 3; retry++) {
+          try {
+            return await chatClient.chatCompletionStream(currentReq, {
+              signal: abortController.signal,
+            });
+          } catch (error) {
+            if (currentReq.reasoning_effort && isReasoningEffortRejectedError(error)) {
+              const { reasoning_effort: _, ...withoutEffort } = currentReq;
+              currentReq = withoutEffort;
+              continue;
+            }
+            if (currentReq.stream_options && isStreamOptionsRejectedError(error)) {
+              const { stream_options: _, ...withoutStreamOptions } = currentReq;
+              currentReq = withoutStreamOptions;
+              continue;
+            }
+            throw error;
           }
-          throw error;
         }
+        return await chatClient.chatCompletionStream(currentReq, {
+          signal: abortController.signal,
+        });
       };
 
       const completeWithReasoningFallback = async (
         req: CopilotCompletionRequest,
       ) => {
         try {
-          return await chatClient.chatCompletion(req);
+          return await chatClient.chatCompletion(req, {
+            signal: abortController.signal,
+          });
         } catch (error) {
           if (req.reasoning_effort && isReasoningEffortRejectedError(error)) {
             const { reasoning_effort: _, ...withoutEffort } = req;
-            return await chatClient.chatCompletion(withoutEffort);
+            return await chatClient.chatCompletion(withoutEffort, {
+              signal: abortController.signal,
+            });
           }
           throw error;
         }
@@ -317,8 +385,15 @@ export function registerResponsesRoute(
         const emitReasoning =
           services.showGeminiReasoning !== false || !/^(google\/)?gemini-/i.test(originalModel);
 
-        const firstUpstream = await openStreamWithReasoningFallback(attempts[0]);
+        let firstUpstream: Response;
+        try {
+          firstUpstream = await openStreamWithReasoningFallback(attempts[0]);
+        } catch (error) {
+          reqSignal?.removeEventListener("abort", onRequestAbort);
+          throw error;
+        }
         if (!firstUpstream.body) {
+          reqSignal?.removeEventListener("abort", onRequestAbort);
           return c.json(
             {
               error: {
@@ -331,10 +406,15 @@ export function registerResponsesRoute(
           );
         }
 
+        const updateRequestLog = c.get("updateRequestLog");
         return stream(c, async (s) => {
           c.header("Content-Type", "text/event-stream");
           c.header("Cache-Control", "no-cache");
           c.header("Connection", "keep-alive");
+
+          s.onAbort(() => {
+            abortController.abort();
+          });
 
           let sharedState: ResponsesStreamState | null = null;
           let streamedToClient = false;
@@ -342,171 +422,240 @@ export function registerResponsesRoute(
           let lastFailureMessage =
             "Model finished without producing assistant output or tool calls.";
 
-          for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx++) {
-            const hasMoreAttempts = attemptIdx + 1 < attempts.length;
-            let upstream: Response;
-            try {
-              upstream =
-                attemptIdx === 0
-                  ? firstUpstream
-                  : await openStreamWithReasoningFallback(attempts[attemptIdx]);
-            } catch (error) {
-              console.warn(
-                `[Codex Responses Route] ChatCompletions recovery attempt ${attemptIdx + 1} failed to connect:`,
-                error instanceof Error ? error.message : String(error),
-              );
-              continue;
-            }
+          try {
+            for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx++) {
+              if (abortController.signal.aborted) return;
+              const hasMoreAttempts = attemptIdx + 1 < attempts.length;
+              let upstream: Response;
+              try {
+                upstream =
+                  attemptIdx === 0
+                    ? firstUpstream
+                    : await openStreamWithReasoningFallback(attempts[attemptIdx]);
+              } catch (error) {
+                if (abortController.signal.aborted) return;
+                console.warn(
+                  `[Codex Responses Route] ChatCompletions recovery attempt ${attemptIdx + 1} failed to connect:`,
+                  error instanceof Error ? error.message : String(error),
+                );
+                continue;
+              }
 
-            if (!upstream.body) continue;
+              if (!upstream.body) continue;
 
-            const attemptState: ResponsesStreamState = streamedToClient
-              ? (sharedState ?? createResponsesStreamState())
-              : createResponsesStreamState();
-            sharedState = attemptState;
+              const attemptState: ResponsesStreamState = streamedToClient
+                ? (sharedState ?? createResponsesStreamState())
+                : createResponsesStreamState();
+              sharedState = attemptState;
 
-            const reader = upstream.body
-              .pipeThrough(
-                createResponsesStreamTransformer(originalModel, {
-                  emitReasoning,
-                  toolNameMapping,
-                  state: attemptState,
-                  deferEmptyFailure: hasMoreAttempts,
-                }),
-              )
-              .getReader();
+              const reader = upstream.body
+                .pipeThrough(
+                  createResponsesStreamTransformer(originalModel, {
+                    emitReasoning,
+                    toolNameMapping,
+                    state: attemptState,
+                    deferEmptyFailure: hasMoreAttempts,
+                  }),
+                )
+                .getReader();
 
-            const preOutputBuffer: string[] = [];
-            let sawSubstantiveOutput = false;
-            let sawFailure = false;
+              const preOutputBuffer: string[] = [];
+              let sawSubstantiveOutput = false;
+              let sawFailure = false;
+              let streamDone = false;
 
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (isSubstantiveTransformedChunk(value)) {
-                  sawSubstantiveOutput = true;
-                }
-                if (value.includes('"type":"response.failed"')) {
-                  sawFailure = true;
+              try {
+                while (true) {
+                  if (abortController.signal.aborted) break;
+                  const { done, value } = await reader.read();
+                  if (done) {
+                    streamDone = true;
+                    break;
+                  }
+                  if (isSubstantiveTransformedChunk(value)) {
+                    sawSubstantiveOutput = true;
+                  }
+                  if (value.includes('"type":"response.failed"')) {
+                    sawFailure = true;
+                    if (streamedToClient) {
+                      await s.write(value);
+                    } else {
+                      preOutputBuffer.push(value);
+                    }
+                    continue;
+                  }
                   if (streamedToClient) {
                     await s.write(value);
-                  } else {
-                    preOutputBuffer.push(value);
+                    continue;
                   }
-                  continue;
+
+                  preOutputBuffer.push(value);
+                  if (isStreamableTransformedChunk(value)) {
+                    streamedToClient = true;
+                    for (const buffered of preOutputBuffer) {
+                      await s.write(buffered);
+                    }
+                    preOutputBuffer.length = 0;
+                  }
                 }
+              } catch (error) {
+                if (abortController.signal.aborted) return;
+                console.error("[Codex Responses Route] ChatCompletions stream error:", error);
+                const interruptedMsg =
+                  error instanceof Error && error.message
+                    ? `Copilot ChatCompletions stream interrupted: ${error.message}`
+                    : "Copilot ChatCompletions stream interrupted before completion";
+                lastFailureMessage = interruptedMsg;
                 if (streamedToClient) {
-                  await s.write(value);
-                  continue;
+                  await s
+                    .write(
+                      buildResponsesFailureSSEFromState(
+                        originalModel,
+                        attemptState,
+                        interruptedMsg,
+                      ),
+                    )
+                    .catch(() => {});
+                  return;
                 }
-
-                preOutputBuffer.push(value);
-                if (isStreamableTransformedChunk(value)) {
-                  streamedToClient = true;
-                  for (const buffered of preOutputBuffer) {
-                    await s.write(buffered);
-                  }
-                  preOutputBuffer.length = 0;
+                sawFailure = true;
+              } finally {
+                if (!streamDone) {
+                  await reader.cancel().catch(() => {});
                 }
+                reader.releaseLock();
               }
-            } catch (error) {
-              console.error("[Codex Responses Route] ChatCompletions stream error:", error);
-              if (streamedToClient) return;
-              sawFailure = true;
-            } finally {
-              reader.releaseLock();
-            }
 
-            if (attemptState.emptyFailureMessage) {
-              sawFailure = true;
-              lastFailureMessage = attemptState.emptyFailureMessage;
-            }
+              if (abortController.signal.aborted) return;
 
-            if (sawSubstantiveOutput) {
-              return;
-            }
-
-            if (!sawFailure) {
-              for (const buffered of preOutputBuffer) {
-                await s.write(buffered);
+              if (attemptState.emptyFailureMessage) {
+                sawFailure = true;
+                lastFailureMessage = attemptState.emptyFailureMessage;
               }
-              return;
-            }
 
-            if (!streamedToClient) {
-              if (!hasMoreAttempts) {
-                lastFailureChunks = preOutputBuffer;
+              if (sawSubstantiveOutput) {
+                return;
               }
-              sharedState = null;
-            } else if (!hasMoreAttempts) {
-              // Final attempt already emitted `response.failed` directly to the stream.
-              return;
+
+              if (!sawFailure) {
+                for (const buffered of preOutputBuffer) {
+                  await s.write(buffered);
+                }
+                return;
+              }
+
+              if (!streamedToClient) {
+                if (!hasMoreAttempts) {
+                  lastFailureChunks = preOutputBuffer;
+                }
+                sharedState = null;
+              } else if (!hasMoreAttempts) {
+                // Final attempt already emitted `response.failed` directly to the stream.
+                return;
+              }
+
+              if (hasMoreAttempts) {
+                console.warn(
+                  `[Codex Responses Route] Empty ChatCompletions stream for model=${originalModel} (attempt ${attemptIdx + 1}/${attempts.length}); retrying with fallback parameters`,
+                );
+              }
             }
 
-            if (hasMoreAttempts) {
-              console.warn(
-                `[Codex Responses Route] Empty ChatCompletions stream for model=${originalModel} (attempt ${attemptIdx + 1}/${attempts.length}); retrying with fallback parameters`,
+            if (abortController.signal.aborted) return;
+
+            if (streamedToClient) {
+              const finalState = sharedState ?? createResponsesStreamState();
+              await s.write(
+                buildResponsesFailureSSEFromState(originalModel, finalState, lastFailureMessage),
               );
+              return;
             }
-          }
 
-          if (streamedToClient) {
-            const finalState = sharedState ?? createResponsesStreamState();
+            if (lastFailureChunks.length > 0) {
+              for (const chunk of lastFailureChunks) {
+                await s.write(chunk);
+              }
+              return;
+            }
+
             await s.write(
-              buildResponsesFailureSSEFromState(originalModel, finalState, lastFailureMessage),
+              buildResponsesFailureSSEFromState(
+                originalModel,
+                createResponsesStreamState(),
+                lastFailureMessage,
+              ),
             );
-            return;
-          }
-
-          if (lastFailureChunks.length > 0) {
-            for (const chunk of lastFailureChunks) {
-              await s.write(chunk);
+          } finally {
+            reqSignal?.removeEventListener("abort", onRequestAbort);
+            if (updateRequestLog && sharedState?.usage) {
+              updateRequestLog({
+                inputTokens: sharedState.usage.input_tokens,
+                outputTokens: sharedState.usage.output_tokens,
+              });
             }
-            return;
           }
-
-          await s.write(
-            buildResponsesFailureSSEFromState(
-              originalModel,
-              createResponsesStreamState(),
-              lastFailureMessage,
-            ),
-          );
         });
       }
 
-      let lastResponsesPayload = convertOpenAIToResponses(
-        await completeWithReasoningFallback(attempts[0]),
-        originalModel,
-        { toolNameMapping },
-      );
-      for (let attemptIdx = 1; attemptIdx < attempts.length; attemptIdx++) {
-        if (lastResponsesPayload.output.length > 0) break;
-        console.warn(
-          `[Codex Responses Route] Empty ChatCompletions response for model=${originalModel} (attempt ${attemptIdx}/${attempts.length}); retrying with fallback parameters`,
-        );
-        const retryCompletion = await completeWithReasoningFallback(attempts[attemptIdx]);
-        lastResponsesPayload = convertOpenAIToResponses(
-          retryCompletion,
+      try {
+        let lastResponsesPayload = convertOpenAIToResponses(
+          await completeWithReasoningFallback(attempts[0]),
           originalModel,
           { toolNameMapping },
         );
-      }
+        for (let attemptIdx = 1; attemptIdx < attempts.length; attemptIdx++) {
+          if (abortController.signal.aborted) break;
+          if (lastResponsesPayload.output.length > 0) break;
+          console.warn(
+            `[Codex Responses Route] Empty ChatCompletions response for model=${originalModel} (attempt ${attemptIdx}/${attempts.length}); retrying with fallback parameters`,
+          );
+          const retryCompletion = await completeWithReasoningFallback(attempts[attemptIdx]);
+          lastResponsesPayload = convertOpenAIToResponses(
+            retryCompletion,
+            originalModel,
+            { toolNameMapping },
+          );
+        }
 
-      if (lastResponsesPayload.usage) {
-        c.set("loggedInputTokens", lastResponsesPayload.usage.input_tokens);
-        c.set("loggedOutputTokens", lastResponsesPayload.usage.output_tokens);
+        if (lastResponsesPayload.usage) {
+          c.set("loggedInputTokens", lastResponsesPayload.usage.input_tokens);
+          c.set("loggedOutputTokens", lastResponsesPayload.usage.output_tokens);
+        }
+        return c.json(lastResponsesPayload);
+      } finally {
+        reqSignal?.removeEventListener("abort", onRequestAbort);
       }
-      return c.json(lastResponsesPayload);
     };
 
     const handleViaNativeResponses = async () => {
+      const abortController = new AbortController();
+      const reqSignal = c.req.raw.signal;
+      const onRequestAbort = () => abortController.abort();
+      if (reqSignal) {
+        if (reqSignal.aborted) {
+          abortController.abort();
+        } else {
+          reqSignal.addEventListener("abort", onRequestAbort, { once: true });
+        }
+      }
+
       if (isStream) {
-        const { response: upstream, toolNameMapping: nativeToolNameMapping } =
-          await services.responses.createResponseStream(requestBody);
+        let upstream: Response;
+        let nativeToolNameMapping: Awaited<
+          ReturnType<typeof services.responses.createResponseStream>
+        >["toolNameMapping"];
+        try {
+          ({ response: upstream, toolNameMapping: nativeToolNameMapping } =
+            await services.responses.createResponseStream(requestBody, {
+              signal: abortController.signal,
+            }));
+        } catch (error) {
+          reqSignal?.removeEventListener("abort", onRequestAbort);
+          throw error;
+        }
 
         if (!upstream.body) {
+          reqSignal?.removeEventListener("abort", onRequestAbort);
           return c.json(
             {
               error: {
@@ -532,38 +681,154 @@ export function registerResponsesRoute(
             }),
           )
           .getReader();
+        const updateRequestLog = c.get("updateRequestLog");
 
         return stream(c, async (s) => {
           c.header("Content-Type", "text/event-stream");
           c.header("Cache-Control", "no-cache");
           c.header("Connection", "keep-alive");
 
+          s.onAbort(() => {
+            abortController.abort();
+          });
+
+          let finalInputTokens: number | undefined;
+          let finalOutputTokens: number | undefined;
+          let finalStreamError: string | undefined;
+          let maxSequenceNumber = -1;
+          let lastResponseId: string | undefined;
+          let wroteAnyBytes = false;
+          let recentTail = "";
+          let streamDone = false;
+
+          const sseParser = createParser({
+            onEvent(event) {
+              const payload = event.data.trim();
+              if (!payload || payload === "[DONE]") return;
+              try {
+                const parsed = JSON.parse(payload) as {
+                  type?: string;
+                  sequence_number?: unknown;
+                  response?: {
+                    id?: unknown;
+                    usage?: { input_tokens?: unknown; output_tokens?: unknown };
+                    error?: { message?: unknown };
+                  };
+                  error?: { message?: unknown };
+                  message?: unknown;
+                };
+                if (
+                  typeof parsed.sequence_number === "number" &&
+                  parsed.sequence_number > maxSequenceNumber
+                ) {
+                  maxSequenceNumber = parsed.sequence_number;
+                }
+                if (typeof parsed.response?.id === "string" && parsed.response.id.length > 0) {
+                  lastResponseId = parsed.response.id;
+                }
+                if (
+                  parsed.type === "response.completed" ||
+                  parsed.type === "response.incomplete"
+                ) {
+                  const usage = parsed.response?.usage;
+                  if (typeof usage?.input_tokens === "number") {
+                    finalInputTokens = usage.input_tokens;
+                  }
+                  if (typeof usage?.output_tokens === "number") {
+                    finalOutputTokens = usage.output_tokens;
+                  }
+                } else if (parsed.type === "response.failed") {
+                  const msg = parsed.response?.error?.message ?? parsed.message;
+                  if (typeof msg === "string" && msg.trim().length > 0) {
+                    finalStreamError = msg.trim().slice(0, 300);
+                  }
+                }
+              } catch {
+                // Ignore non-JSON SSE payloads.
+              }
+            },
+          });
+
           try {
             while (true) {
+              if (abortController.signal.aborted) break;
               const { done, value } = await reader.read();
-              if (done) break;
-              await s.write(value);
+              if (done) {
+                streamDone = true;
+                break;
+              }
+              if (value && value.length > 0) {
+                wroteAnyBytes = true;
+                recentTail = (recentTail + value).slice(-4);
+                sseParser.feed(value);
+                await s.write(value);
+              }
             }
           } catch (error) {
-            console.error("[Codex Responses Route] Stream error:", error);
+            if (!abortController.signal.aborted) {
+              console.error("[Codex Responses Route] Stream error:", error);
+              const safeMsg = "Copilot upstream stream interrupted before completion";
+              finalStreamError = safeMsg;
+              const failed = {
+                type: "response.failed",
+                sequence_number: maxSequenceNumber + 1,
+                response: {
+                  id: lastResponseId ?? `resp_${Date.now()}`,
+                  object: "response",
+                  created_at: Math.floor(Date.now() / 1000),
+                  status: "failed",
+                  model: originalModel,
+                  output: [],
+                  error: { code: "upstream_stream_interrupted", message: safeMsg },
+                },
+              };
+              const endedWithEventBoundary =
+                recentTail.endsWith("\n\n") || recentTail.endsWith("\r\n\r\n");
+              const leadingSeparator = wroteAnyBytes && !endedWithEventBoundary ? "\n\n" : "";
+              await s
+                .write(`${leadingSeparator}event: response.failed\ndata: ${JSON.stringify(failed)}\n\n`)
+                .catch(() => {});
+            }
           } finally {
+            reqSignal?.removeEventListener("abort", onRequestAbort);
+            if (!streamDone) {
+              await reader.cancel().catch(() => {});
+            }
             reader.releaseLock();
+            if (
+              updateRequestLog &&
+              (finalInputTokens !== undefined ||
+                finalOutputTokens !== undefined ||
+                finalStreamError !== undefined)
+            ) {
+              updateRequestLog({
+                ...(finalInputTokens !== undefined ? { inputTokens: finalInputTokens } : {}),
+                ...(finalOutputTokens !== undefined ? { outputTokens: finalOutputTokens } : {}),
+                ...(finalStreamError !== undefined ? { error: finalStreamError } : {}),
+              });
+            }
           }
         });
       }
 
-      const responseJson = (await services.responses.createResponse(requestBody)) as {
-        usage?: { input_tokens?: number; output_tokens?: number };
-      };
-      if (responseJson.usage) {
-        if (typeof responseJson.usage.input_tokens === "number") {
-          c.set("loggedInputTokens", responseJson.usage.input_tokens);
+      try {
+        const responseJson = (await services.responses.createResponse(requestBody, {
+          signal: abortController.signal,
+        })) as {
+          usage?: { input_tokens?: number; output_tokens?: number };
+        };
+        if (responseJson.usage) {
+          if (typeof responseJson.usage.input_tokens === "number") {
+            c.set("loggedInputTokens", responseJson.usage.input_tokens);
+          }
+          if (typeof responseJson.usage.output_tokens === "number") {
+            c.set("loggedOutputTokens", responseJson.usage.output_tokens);
+          }
         }
-        if (typeof responseJson.usage.output_tokens === "number") {
-          c.set("loggedOutputTokens", responseJson.usage.output_tokens);
-        }
+        return c.json(responseJson);
+      } finally {
+        reqSignal?.removeEventListener("abort", onRequestAbort);
       }
-      return c.json(responseJson);
     };
 
     const handleViaOpenAIPassthrough = async () => {
@@ -1063,7 +1328,7 @@ export function registerResponsesRoute(
 }
 
 const CONTEXT_EXCEEDED_PATTERNS =
-  /context.*(length|window|limit)|too many tokens|payload[\s_-]?too[\s_-]?large|prompt.*too.*long|max(?:imum)?[\s_-]?tokens|exceeds[\s_-]?(?:the[\s_-]?)?(?:max|context)/i;
+  /context.*(length|window|limit)|too many tokens|payload[\s_-]?too[\s_-]?large|prompt.*too.*long|max(?:imum)?[\s_-]?tokens.*(?:exceeded|limit)|exceeds[\s_-]?(?:the[\s_-]?)?(?:max(?:imum)?[\s_-]?tokens|context)/i;
 
 function isContextWindowExceededError(error: unknown, message: string): boolean {
   if (error instanceof CopilotUpstreamError) {

@@ -8,10 +8,11 @@ import { TokenManager } from "./token-manager";
 import { CopilotUpstreamError, truncateUpstreamBody } from "./upstream-error";
 
 function hasVisionContent(request: CopilotCompletionRequest): boolean {
+  if (!Array.isArray(request.messages)) return false;
   for (const msg of request.messages) {
-    if (!Array.isArray(msg.content)) continue;
+    if (!msg || typeof msg !== "object" || !Array.isArray(msg.content)) continue;
     for (const part of msg.content) {
-      if (part && part.type === "image_url") {
+      if (part && typeof part === "object" && part.type === "image_url") {
         return true;
       }
     }
@@ -63,17 +64,22 @@ export class CopilotClient {
   /**
    * Send a non-streaming chat completion request
    */
-  async chatCompletion(request: CopilotCompletionRequest): Promise<CopilotCompletionResponse> {
+  async chatCompletion(
+    request: CopilotCompletionRequest,
+    options?: { signal?: AbortSignal; headers?: Record<string, string> },
+  ): Promise<CopilotCompletionResponse> {
     const { token, url } = await resolveChatTarget(this.tokenManager);
     const headers = {
       ...buildCopilotHeaders(token),
       ...(hasVisionContent(request) ? { "Copilot-Vision-Request": "true" } : {}),
+      ...(options?.headers ?? {}),
     };
 
     const response = await fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify({ ...request, stream: false }),
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
 
     if (!response.ok) {
@@ -91,17 +97,22 @@ export class CopilotClient {
   /**
    * Send a streaming chat completion request, returns a ReadableStream
    */
-  async chatCompletionStream(request: CopilotCompletionRequest): Promise<Response> {
+  async chatCompletionStream(
+    request: CopilotCompletionRequest,
+    options?: { signal?: AbortSignal; headers?: Record<string, string> },
+  ): Promise<Response> {
     const { token, url } = await resolveChatTarget(this.tokenManager);
     const headers = {
       ...buildCopilotStreamHeaders(token),
       ...(hasVisionContent(request) ? { "Copilot-Vision-Request": "true" } : {}),
+      ...(options?.headers ?? {}),
     };
 
     const response = await fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify({ ...request, stream: true }),
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
 
     if (!response.ok) {

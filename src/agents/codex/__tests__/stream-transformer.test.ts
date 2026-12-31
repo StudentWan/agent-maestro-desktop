@@ -553,4 +553,148 @@ describe("createResponsesStreamTransformer", () => {
       { type: "function_call", call_id: "call_after_nl", name: "exec_command" },
     ]);
   });
+
+  it("keeps interleaved parallel tool_call deltas attached to their original output items with item_id", async () => {
+    const sse = buildCopilotSSE([
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [
+              { index: 0, id: "call_a", type: "function", function: { name: "read_file", arguments: '{"path":' } },
+              { index: 1, id: "call_b", type: "function", function: { name: "list_dir", arguments: '{"dir":' } },
+            ],
+          },
+          finish_reason: null,
+        }],
+      },
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [
+              { index: 0, function: { arguments: '"a.ts"}' } },
+              { index: 1, function: { arguments: '"src"}' } },
+            ],
+          },
+          finish_reason: null,
+        }],
+      },
+      {
+        choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 40,
+          total_tokens: 140,
+          prompt_tokens_details: { cached_tokens: 60 },
+        },
+      },
+    ]);
+
+    const events = await runTransformer(sse);
+    const completed = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.completed" }> =>
+        e.type === "response.completed",
+    );
+    expect(completed?.response.output).toHaveLength(2);
+    expect(completed?.response.output[0]).toMatchObject({
+      type: "function_call",
+      call_id: "call_a",
+      name: "read_file",
+      arguments: '{"path":"a.ts"}',
+      status: "completed",
+    });
+    expect(completed?.response.output[1]).toMatchObject({
+      type: "function_call",
+      call_id: "call_b",
+      name: "list_dir",
+      arguments: '{"dir":"src"}',
+      status: "completed",
+    });
+    expect(completed?.response.usage?.input_tokens_details?.cached_tokens).toBe(60);
+
+    const addedItems = events.filter(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.output_item.added" }> =>
+        e.type === "response.output_item.added",
+    );
+    expect(addedItems).toHaveLength(2);
+    expect(addedItems.every((e) => e.item.status === "in_progress")).toBe(true);
+
+    const argDeltas = events.filter(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.function_call_arguments.delta" }> =>
+        e.type === "response.function_call_arguments.delta",
+    );
+    expect(argDeltas.every((e) => typeof e.item_id === "string" && e.item_id.length > 0)).toBe(true);
+
+    // Strict Codex CLI invariant: never have two output items open simultaneously.
+    let openCount = 0;
+    for (const ev of events) {
+      if (ev.type === "response.output_item.added") {
+        openCount++;
+        expect(openCount).toBe(1);
+      } else if (ev.type === "response.output_item.done") {
+        openCount--;
+        expect(openCount).toBe(0);
+      }
+    }
+    expect(openCount).toBe(0);
+  });
+
+  it("emits response.incomplete when finish_reason is length after producing output", async () => {
+    const sse = buildCopilotSSE([
+      { choices: [{ index: 0, delta: { content: "truncated text" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "length" }] },
+    ]);
+
+    const events = await runTransformer(sse);
+    const incomplete = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.incomplete" }> =>
+        e.type === "response.incomplete",
+    );
+    expect(incomplete).toBeDefined();
+    expect(incomplete?.response.status).toBe("incomplete");
+    expect(incomplete?.response.incomplete_details).toEqual({ reason: "max_output_tokens" });
+    expect(events.some((e) => e.type === "response.completed")).toBe(false);
+  });
+
+  it("preserves the original upstream call_id on buffered parallel tool calls if later deltas carry an id", async () => {
+    const sse = buildCopilotSSE([
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [
+              { index: 0, id: "call_first", type: "function", function: { name: "tool_a", arguments: "{}" } },
+              { index: 1, id: "call_real_second", type: "function", function: { name: "tool_b", arguments: "{\"k\":" } },
+            ],
+          },
+          finish_reason: null,
+        }],
+      },
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [
+              { index: 1, id: "call_spurious_overwrite", function: { arguments: "1}" } },
+            ],
+          },
+          finish_reason: null,
+        }],
+      },
+      { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+    ]);
+
+    const events = await runTransformer(sse);
+    const completed = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.completed" }> =>
+        e.type === "response.completed",
+    );
+    expect(completed?.response.output[1]).toMatchObject({
+      type: "function_call",
+      call_id: "call_real_second",
+      name: "tool_b",
+      arguments: "{\"k\":1}",
+    });
+  });
 });

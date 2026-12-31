@@ -49,10 +49,31 @@ import { restoreResponsesPayloadToolNamespaces } from "./responses-stream";
 /** Resolve `${baseUrl}/responses`, normalising any trailing `/v1` segment. */
 function resolveResponsesUrl(baseUrl: string): string {
   const normalized = baseUrl.trim().replace(/\/+$/, "");
-  // Copilot's base ends without /v1 in production, but tolerate either.
-  return normalized.endsWith("/v1")
-    ? `${normalized}/responses`
-    : `${normalized}/responses`;
+  return `${normalized}/responses`;
+}
+
+function hasVisionInput(body: unknown): boolean {
+  if (!body || typeof body !== "object") return false;
+  const input = (body as { input?: unknown }).input;
+  if (!Array.isArray(input)) return false;
+  for (const item of input) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as { content?: unknown; output?: unknown };
+    for (const field of [record.content, record.output]) {
+      if (!Array.isArray(field)) continue;
+      for (const part of field) {
+        if (
+          part &&
+          typeof part === "object" &&
+          ((part as { type?: unknown }).type === "input_image" ||
+            (part as { type?: unknown }).type === "image_url")
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -230,8 +251,11 @@ export class CopilotResponsesClient {
    * Forward a non-streaming Responses request. Returns the parsed JSON
    * body unchanged from Copilot.
    */
-  async createResponse(body: unknown): Promise<unknown> {
-    const { response, toolNameMapping } = await this.send(body, false);
+  async createResponse(
+    body: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown> {
+    const { response, toolNameMapping } = await this.send(body, false, options);
     const json = await response.json();
     return restoreResponsesPayloadToolNamespaces(json, toolNameMapping);
   }
@@ -242,28 +266,39 @@ export class CopilotResponsesClient {
    * the route restores namespaced `function_call` events from the same mapping
    * without recomputing it.
    */
-  async createResponseStream(body: unknown): Promise<ResponsesStreamResult> {
-    return this.send(body, true);
+  async createResponseStream(
+    body: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<ResponsesStreamResult> {
+    return this.send(body, true, options);
   }
 
   private async send(
     body: unknown,
     stream: boolean,
+    options?: { signal?: AbortSignal },
   ): Promise<{ response: Response; toolNameMapping?: ToolNameMapping }> {
     const tokenBundle = await this.tokenManager.getTokenBundle();
     const sanitized = sanitizeBody(body);
     let requestBody = { ...(sanitized.body as object), stream };
+    const visionHeader: Record<string, string> = hasVisionInput(requestBody)
+      ? { "Copilot-Vision-Request": "true" }
+      : {};
 
     // Only retry a rejected HTTP request, before any SSE events or tool calls
     // have reached Codex. Never replay a stream that has already started.
     for (let attempt = 0; ; attempt++) {
-      const headers = stream
-        ? buildCopilotStreamHeaders(tokenBundle.token)
-        : buildCopilotHeaders(tokenBundle.token);
+      const headers = {
+        ...(stream
+          ? buildCopilotStreamHeaders(tokenBundle.token)
+          : buildCopilotHeaders(tokenBundle.token)),
+        ...visionHeader,
+      };
       const response = await fetch(resolveResponsesUrl(tokenBundle.baseUrl), {
         method: "POST",
         headers,
         body: JSON.stringify(requestBody),
+        ...(options?.signal ? { signal: options.signal } : {}),
       });
       if (response.ok) {
         return { response, toolNameMapping: sanitized.toolNameMapping };

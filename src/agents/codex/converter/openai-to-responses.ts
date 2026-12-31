@@ -69,17 +69,38 @@ export function convertOpenAIToResponses(
     }
   }
 
+  const finishReason = choice?.finish_reason;
+  const incompleteReason =
+    finishReason === "length"
+      ? ("max_output_tokens" as const)
+      : finishReason === "content_filter"
+        ? ("content_filter" as const)
+        : null;
+
+  const cachedTokens = copilotResponse.usage?.prompt_tokens_details?.cached_tokens;
+  const reasoningTokens =
+    copilotResponse.usage?.completion_tokens_details?.reasoning_tokens;
+
   return {
     id: `resp_${copilotResponse.id || Date.now()}`,
     object: "response",
     created_at: copilotResponse.created || Math.floor(Date.now() / 1000),
-    status: "completed",
+    status: incompleteReason ? "incomplete" : "completed",
+    ...(incompleteReason
+      ? { incomplete_details: { reason: incompleteReason } }
+      : {}),
     model: originalModel,
     output,
     usage: {
       input_tokens: copilotResponse.usage?.prompt_tokens ?? 0,
       output_tokens: copilotResponse.usage?.completion_tokens ?? 0,
       total_tokens: copilotResponse.usage?.total_tokens,
+      ...(typeof cachedTokens === "number"
+        ? { input_tokens_details: { cached_tokens: cachedTokens } }
+        : {}),
+      ...(typeof reasoningTokens === "number"
+        ? { output_tokens_details: { reasoning_tokens: reasoningTokens } }
+        : {}),
     },
     error: null,
     conversation_id: null,

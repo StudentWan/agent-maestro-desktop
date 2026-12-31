@@ -229,4 +229,36 @@ describe("isSupportedCodexModel & isLegacyCodexModel", () => {
     expect(isSupportedCodexModel("gpt-4o", { includeLegacy: true })).toBe(true);
     expect(isSupportedCodexModel("gpt-4.1", { includeLegacy: true })).toBe(true);
   });
+
+  it("captures max_output_tokens from Copilot capabilities.limits", async () => {
+    const tokenManager = {
+      getToken: vi.fn().mockResolvedValue("jwt"),
+      getTokenBundle: vi.fn().mockResolvedValue({
+        token: "jwt",
+        expiresAt: Math.floor(Date.now() / 1000) + 1800,
+        baseUrl: "https://api.individual.githubcopilot.com",
+      }),
+    } as unknown as TokenManager;
+    mockFetch.mockResolvedValueOnce(
+      createFetchResponse({
+        data: [
+          {
+            id: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            version: "gemini-4-neon",
+            supported_endpoints: ["/chat/completions"],
+            capabilities: {
+              type: "chat",
+              limits: { max_prompt_tokens: 1048576, max_output_tokens: 65536 },
+            },
+          },
+        ],
+      }),
+    );
+
+    const models = await fetchAvailableCodexModels(tokenManager);
+    expect(models).toHaveLength(1);
+    expect(models[0]?.contextWindow).toBe(1048576);
+    expect(models[0]?.maxOutputTokens).toBe(65536);
+  });
 });

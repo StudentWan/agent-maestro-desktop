@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { Hono } from 'hono'
 import { createRequestLogger } from '../middleware/request-logger'
+import { resolveCorsOrigin } from '../server'
 
 describe('request-logger middleware', () => {
   it('logs request details after response', async () => {
@@ -212,5 +213,47 @@ describe('request-logger middleware', () => {
     expect(updated.id).toBe(initial.id)
     expect(updated.inputTokens).toBe(42)
     expect(updated.outputTokens).toBe(17)
+  })
+
+  it('skips internal UI model probes and propagates cachedTokens/reasoningTokens', async () => {
+    const logCallback = vi.fn()
+    const app = new Hono()
+    app.use('*', createRequestLogger(logCallback))
+    app.get('/dsh/v1/models', (c) => c.json({ data: [] }))
+    app.post('/dsh/v1/responses', (c) => {
+      c.set('loggedModel', 'gpt-6.2-sol')
+      c.set('loggedInputTokens', 5080)
+      c.set('loggedOutputTokens', 42)
+      c.set('loggedCachedTokens', 5063)
+      c.set('loggedReasoningTokens', 20)
+      return c.json({ ok: true })
+    })
+
+    const probeRes = await app.request('/dsh/v1/models', {
+      headers: { 'X-Agent-Maestro-Internal': '1' },
+    })
+    expect(probeRes.status).toBe(200)
+    expect(logCallback).not.toHaveBeenCalled()
+
+    const realRes = await app.request('/dsh/v1/responses', { method: 'POST' })
+    expect(realRes.status).toBe(200)
+    expect(logCallback).toHaveBeenCalledTimes(1)
+    expect(logCallback.mock.calls[0][0]).toMatchObject({
+      model: 'gpt-6.2-sol',
+      inputTokens: 5080,
+      outputTokens: 42,
+      cachedTokens: 5063,
+      reasoningTokens: 20,
+    })
+  })
+
+  it('restricts proxy CORS origins strictly to explicit localhost/loopback origins', () => {
+    expect(resolveCorsOrigin('http://localhost:5173')).toBe('http://localhost:5173')
+    expect(resolveCorsOrigin('http://127.0.0.1:23337')).toBe('http://127.0.0.1:23337')
+    expect(resolveCorsOrigin('http://[::1]:3000')).toBe('http://[::1]:3000')
+    expect(resolveCorsOrigin('file://')).toBe('')
+    expect(resolveCorsOrigin('null')).toBe('')
+    expect(resolveCorsOrigin('https://evil-attacker.example')).toBe('')
+    expect(resolveCorsOrigin('http://localhost.evil.com')).toBe('')
   })
 })

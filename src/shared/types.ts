@@ -77,6 +77,10 @@ export interface RequestLogEntry {
   durationMs: number;
   inputTokens?: number;
   outputTokens?: number;
+  /** Prompt tokens served from upstream prompt cache, when reported. */
+  cachedTokens?: number;
+  /** Reasoning / thinking tokens billed inside output, when reported. */
+  reasoningTokens?: number;
   thinkingLevel?: string;
   stream: boolean;
   /** Short, human-friendly error message (exception .message or similar). */

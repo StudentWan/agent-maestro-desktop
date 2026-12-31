@@ -7,13 +7,17 @@ import type {
   GhCliStatus,
 } from "../../codespace/types";
 import { KNOWN_CODESPACE_STATES } from "../../codespace/types";
+import { canPollCodespaces } from "../utils/ui-helpers";
+import CopyButton from "./CopyButton";
 
 const api = window.copilotBridge;
 
 const POLL_INTERVAL_MS = 60_000; // 60 seconds
+const GH_REFRESH_CMD = "gh auth refresh -h github.com -s codespace";
 
 interface Props {
   authenticated: boolean;
+  onConnectedCountChange?: (count: number) => void;
 }
 
 type DisplayItem = {
@@ -100,7 +104,7 @@ function describeError(code: CodespaceErrorCode | undefined): string | null {
     case "port-exhausted":
       return "All candidate local ports are busy. Free one and retry.";
     case "remote-config-failed":
-      return "Couldn't write Claude config in the codespace (SSH may not be ready, or python3 is missing). Try Reconnect.";
+      return "Couldn't write remote agent config in the codespace (SSH may not be ready, or python3 is missing). Try Reconnect.";
     case "ssh-tunnel-failed":
       return "SSH tunnel didn't come up. Check that the codespace is running and gh CLI is authenticated.";
     case "max-reconnect-reached":
@@ -108,15 +112,18 @@ function describeError(code: CodespaceErrorCode | undefined): string | null {
     case "reconnect-failed":
       return "Last reconnect attempt failed. Click Reconnect to try again.";
     case "codespace-unavailable":
-      return "Codespace is no longer Available (stopped, deleted, or otherwise unreachable). Auto-reconnect was skipped on purpose to avoid silently restarting it. Start the codespace on github.com or in VS Code, then click Reconnect.";
+      return "Codespace is no longer Available (stopped, deleted, or unreachable). Start it on github.com or in VS Code, then click Reconnect.";
     case "state-check-failed":
-      return "Couldn't reach the GitHub API to check codespace state. Auto-reconnect was skipped to avoid resurrecting a stopped codespace. Click Reconnect once your network is back.";
+      return "Couldn't reach the GitHub API to check codespace state. Click Reconnect once your network is back.";
     default:
       return null;
   }
 }
 
-export default function CodespacePanel({ authenticated }: Props) {
+export default function CodespacePanel({
+  authenticated,
+  onConnectedCountChange,
+}: Props) {
   const [ghStatus, setGhStatus] = useState<GhCliStatus | null>(null);
   const [codespaces, setCodespaces] = useState<CodespaceInfo[]>([]);
   const [connections, setConnections] = useState<CodespaceConnection[]>([]);
@@ -127,20 +134,40 @@ export default function CodespacePanel({ authenticated }: Props) {
   const [expandedDetails, setExpandedDetails] = useState<Set<string>>(new Set());
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  const pollAllowed = canPollCodespaces(ghStatus);
+
+  useEffect(() => {
+    const connected = connections.filter((c) => c.connectionState === "connected").length;
+    onConnectedCountChange?.(connected);
+  }, [connections, onConnectedCountChange]);
+
   const refresh = useCallback(async () => {
     if (!authenticated) return;
     setLoading(true);
     setError(null);
     try {
-      const [status, list, conns, active] = await Promise.all([
-        api.codespace.checkGhCli(),
-        api.codespace.list().catch(() => [] as CodespaceInfo[]),
-        api.codespace.getConnections(),
+      const status = (await api.codespace.checkGhCli()) as GhCliStatus;
+      setGhStatus(status);
+
+      const conns = (await api.codespace.getConnections()) as CodespaceConnection[];
+      setConnections(conns);
+
+      // Avoid calling `gh api /user/codespaces` (which spams HTTP 403 every
+      // minute) when gh CLI is missing or lacks the `codespace` scope.
+      if (!canPollCodespaces(status)) {
+        setCodespaces([]);
+        setActiveVscode([]);
+        return;
+      }
+
+      const [list, active] = await Promise.all([
+        api.codespace.list().catch((err) => {
+          setError(err instanceof Error ? err.message : String(err));
+          return [] as CodespaceInfo[];
+        }),
         api.codespace.listActiveVscode().catch(() => [] as string[]),
       ]);
-      setGhStatus(status as GhCliStatus);
       setCodespaces(list as CodespaceInfo[]);
-      setConnections(conns as CodespaceConnection[]);
       setActiveVscode(active as string[]);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -149,13 +176,24 @@ export default function CodespacePanel({ authenticated }: Props) {
     }
   }, [authenticated]);
 
-  // Initial load + auto-refresh polling (pause when hidden)
+  // Initial load once on mount / auth change
   useEffect(() => {
-    refresh();
+    void refresh();
+  }, [refresh]);
+
+  // Only poll every 60s when gh CLI actually has codespace permission
+  useEffect(() => {
+    if (!authenticated || !pollAllowed) {
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      return;
+    }
 
     const startPolling = () => {
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
-      pollTimerRef.current = setInterval(refresh, POLL_INTERVAL_MS);
+      pollTimerRef.current = setInterval(() => void refresh(), POLL_INTERVAL_MS);
     };
 
     const stopPolling = () => {
@@ -169,7 +207,7 @@ export default function CodespacePanel({ authenticated }: Props) {
       if (document.hidden) {
         stopPolling();
       } else {
-        refresh();
+        void refresh();
         startPolling();
       }
     };
@@ -181,9 +219,9 @@ export default function CodespacePanel({ authenticated }: Props) {
       stopPolling();
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [refresh]);
+  }, [authenticated, pollAllowed, refresh]);
 
-  // Listen for status changes
+  // Listen for live connection status changes
   useEffect(() => {
     const unsubStatus = api.codespace.onStatusChanged((conn) => {
       const c = conn as CodespaceConnection;
@@ -212,13 +250,13 @@ export default function CodespacePanel({ authenticated }: Props) {
     };
   }, []);
 
-  // Tick every 15s so "uptime" / "last health Xs ago" stay fresh without
-  // waiting for the 60s poll. Cheap because nothing else re-renders.
+  // Tick every 15s when at least one connection is active so uptime stays fresh
   const [, setNow] = useState(0);
   useEffect(() => {
+    if (connections.length === 0) return;
     const id = setInterval(() => setNow((n) => n + 1), 15_000);
     return () => clearInterval(id);
-  }, []);
+  }, [connections.length]);
 
   const toggleDetails = useCallback((name: string) => {
     setExpandedDetails((prev) => {
@@ -247,16 +285,17 @@ export default function CodespacePanel({ authenticated }: Props) {
     }
   }, []);
 
-  if (!authenticated) return null;
+  if (!authenticated) {
+    return (
+      <section className="bg-slate-900 rounded-xl p-5 border border-slate-800">
+        <h2 className="text-sm font-semibold text-slate-100 mb-1">Codespaces</h2>
+        <p className="text-xs text-slate-500">
+          Sign in with GitHub Copilot first to manage remote Codespace tunnels.
+        </p>
+      </section>
+    );
+  }
 
-  // Merge codespaces with connections.
-  //
-  // Default view: only show codespaces that are either currently open in the
-  // local VS Code OR have an active proxy connection. This keeps the panel
-  // focused on "what's running right now" instead of dumping the user's
-  // entire account inventory. The "Show all" toggle restores the old
-  // behavior for cases where the user wants to manually start a stopped
-  // codespace.
   const activeNameSet = new Set(activeVscode);
   const connectedNameSet = new Set(connections.map((c) => c.id));
   const filtered = showAll
@@ -273,28 +312,42 @@ export default function CodespacePanel({ authenticated }: Props) {
     }));
 
   const hiddenCount = codespaces.length - filtered.length;
+  const missingScope = Boolean(
+    ghStatus?.installed && ghStatus.authenticated && !ghStatus.hasCodespaceScope,
+  );
+  const notGhAuthed = Boolean(ghStatus?.installed && !ghStatus.authenticated);
 
   return (
-    <div className="bg-gray-800 rounded-lg p-4 border border-gray-700 col-span-full">
-      <div className="flex items-center justify-between mb-3">
-        <h2 className="text-lg font-semibold">Codespaces</h2>
+    <section className="bg-slate-900 rounded-xl p-4 border border-slate-800 space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-slate-100">
+            GitHub Codespaces
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Optional SSH reverse-tunnel bridge for running Claude Code / Codex inside remote Codespaces.
+          </p>
+        </div>
         <div className="flex items-center gap-3">
-          <label className="text-xs text-gray-400 flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={showAll}
-              onChange={(e) => setShowAll(e.target.checked)}
-              className="accent-blue-500"
-            />
-            Show all
-            {!showAll && hiddenCount > 0 && (
-              <span className="text-gray-500">({hiddenCount} hidden)</span>
-            )}
-          </label>
+          {pollAllowed && (
+            <label className="text-xs text-slate-400 flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={showAll}
+                onChange={(e) => setShowAll(e.target.checked)}
+                className="accent-blue-500"
+              />
+              Show all
+              {!showAll && hiddenCount > 0 && (
+                <span className="text-slate-500">({hiddenCount} hidden)</span>
+              )}
+            </label>
+          )}
           <button
-            onClick={refresh}
+            type="button"
+            onClick={() => void refresh()}
             disabled={loading}
-            className="text-sm px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded transition-colors disabled:opacity-50"
+            className="text-xs px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors disabled:opacity-50"
           >
             {loading ? "Refreshing..." : "Refresh"}
           </button>
@@ -303,38 +356,66 @@ export default function CodespacePanel({ authenticated }: Props) {
 
       {/* gh CLI status */}
       {ghStatus && (
-        <div className="text-sm mb-3 text-gray-400">
-          gh CLI:{" "}
-          {ghStatus.installed ? (
-            <span className="text-green-400">
-              v{ghStatus.version}
-              {!ghStatus.meetsMinVersion && " (needs >= 2.13.0)"}
-              {!ghStatus.authenticated && " | Not authenticated"}
-              {ghStatus.authenticated && !ghStatus.hasCodespaceScope && " | Missing codespace scope"}
-            </span>
-          ) : (
-            <span className="text-red-400">
-              Not installed —{" "}
-              <a href="https://cli.github.com" className="underline text-blue-400" target="_blank" rel="noreferrer">
-                Install gh CLI
-              </a>
-            </span>
+        <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2.5 text-xs space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-slate-400">gh CLI:</span>
+            {!ghStatus.installed ? (
+              <span className="text-rose-400">
+                Not installed —{" "}
+                <a
+                  href="https://cli.github.com"
+                  className="underline text-blue-400"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Install gh CLI
+                </a>
+              </span>
+            ) : !ghStatus.meetsMinVersion ? (
+              <span className="text-amber-300 font-mono">
+                v{ghStatus.version} (needs &gt;= 2.13.0)
+              </span>
+            ) : notGhAuthed ? (
+              <span className="text-amber-300">
+                v{ghStatus.version} · Not authenticated (run{" "}
+                <code className="font-mono text-amber-200">gh auth login</code>)
+              </span>
+            ) : missingScope ? (
+              <span className="text-amber-300">
+                v{ghStatus.version} · Missing{" "}
+                <code className="font-mono text-amber-200">codespace</code> scope
+                (background polling paused)
+              </span>
+            ) : (
+              <span className="text-emerald-400 font-mono">
+                v{ghStatus.version} · Ready
+              </span>
+            )}
+          </div>
+
+          {missingScope && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+              <code className="text-[11px] font-mono text-amber-200/90">
+                {GH_REFRESH_CMD}
+              </code>
+              <CopyButton text={GH_REFRESH_CMD} label="Copy command" />
+            </div>
           )}
         </div>
       )}
 
       {error && (
-        <div className="text-sm text-red-400 mb-3 bg-red-900/20 p-2 rounded">
+        <div className="text-xs text-rose-300 bg-rose-950/30 border border-rose-500/30 p-2.5 rounded-lg">
           {error}
         </div>
       )}
 
       {/* Codespace list */}
-      {items.length === 0 && !loading && (
-        <p className="text-sm text-gray-500">
+      {pollAllowed && items.length === 0 && !loading && (
+        <p className="text-xs text-slate-500 py-4 text-center border border-dashed border-slate-800 rounded-lg">
           {codespaces.length === 0
-            ? "No Codespaces found"
-            : "No Codespaces are currently open in VS Code. Toggle 'Show all' to see your full inventory."}
+            ? "No Codespaces found in your GitHub account."
+            : "No Codespaces are currently open in VS Code. Toggle 'Show all' to view your full inventory."}
         </p>
       )}
 
@@ -343,7 +424,10 @@ export default function CodespacePanel({ authenticated }: Props) {
           const conn = item.connection;
           const connState = conn?.connectionState;
           const isConnected = connState === "connected";
-          const isInProgress = connState === "connecting" || connState === "disconnecting" || connState === "reconnecting";
+          const isInProgress =
+            connState === "connecting" ||
+            connState === "disconnecting" ||
+            connState === "reconnecting";
           const isError = connState === "error";
           const isAvailable = item.info.state === KNOWN_CODESPACE_STATES.AVAILABLE;
           const isShutdown = item.info.state === KNOWN_CODESPACE_STATES.SHUTDOWN;
@@ -353,12 +437,19 @@ export default function CodespacePanel({ authenticated }: Props) {
           const hasDetails = isError || isConnected;
 
           return (
-            <div key={item.info.name} className={`bg-gray-700/50 rounded p-3 ${isOtherState ? "opacity-50" : ""}`}>
+            <div
+              key={item.info.name}
+              className={`bg-slate-950/60 border border-slate-800 rounded-lg p-3 ${
+                isOtherState ? "opacity-50" : ""
+              }`}
+            >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span>{stateIcon(connState)}</span>
-                    <span className="font-mono text-sm truncate">{item.info.displayName}</span>
+                    <span className="font-mono text-xs text-slate-100 truncate">
+                      {item.info.displayName}
+                    </span>
                     {conn?.source === "vscode-auto" && (
                       <span
                         title="Auto-bridged from VS Code"
@@ -368,96 +459,105 @@ export default function CodespacePanel({ authenticated }: Props) {
                       </span>
                     )}
                     {isConnected && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-green-900/40 text-green-300 border border-green-700/50">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-900/40 text-emerald-300 border border-emerald-700/50">
                         connected
                       </span>
                     )}
                     {isInProgress && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-yellow-900/40 text-yellow-300 border border-yellow-700/50">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-900/40 text-amber-300 border border-amber-700/50">
                         {connState}
                       </span>
                     )}
                     {isError && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-900/40 text-red-300 border border-red-700/50">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-900/40 text-rose-300 border border-rose-700/50">
                         error{conn?.errorCode ? `: ${conn.errorCode}` : ""}
                       </span>
                     )}
                   </div>
-                  <div className="text-xs text-gray-400 mt-1 ml-6">{item.info.repository}</div>
+                  <div className="text-[11px] text-slate-400 mt-1 ml-6">
+                    {item.info.repository}
+                  </div>
 
-                  {/* In-progress sub-status */}
                   {isInProgress && (
-                    <div className="text-xs text-yellow-300/90 mt-1 ml-6">
+                    <div className="text-[11px] text-amber-300/90 mt-1 ml-6">
                       {describeProgress(connState, conn?.progress)}
                     </div>
                   )}
 
-                  {/* Connected: chips */}
                   {isConnected && conn && (
-                    <div className="text-xs text-gray-400 mt-1 ml-6 flex flex-wrap gap-x-3 gap-y-1">
+                    <div className="text-[11px] text-slate-400 mt-1 ml-6 flex flex-wrap gap-x-3 gap-y-1">
                       <span title="local port → remote port">
-                        port <span className="text-gray-200 font-mono">:{conn.localPort}</span>
+                        port <span className="text-slate-200 font-mono">:{conn.localPort}</span>
                         {" → "}
-                        <span className="text-gray-200 font-mono">:{conn.remotePort}</span>
+                        <span className="text-slate-200 font-mono">:{conn.remotePort}</span>
                       </span>
                       <span title="time since connected">
-                        up <span className="text-gray-200">{formatUptime(conn.connectedAt)}</span>
+                        up <span className="text-slate-200">{formatUptime(conn.connectedAt)}</span>
                       </span>
                       <span title="last successful health check">
-                        health <span className="text-gray-200">{formatRelative(conn.lastHealthCheck)}</span>
+                        health <span className="text-slate-200">{formatRelative(conn.lastHealthCheck)}</span>
                       </span>
                       {conn.reconnectAttempts > 0 && (
-                        <span title="Reconnect attempts since this session started">
-                          reconnects <span className="text-gray-200">{conn.reconnectAttempts}</span>
+                        <span>
+                          reconnects <span className="text-slate-200">{conn.reconnectAttempts}</span>
                         </span>
                       )}
                     </div>
                   )}
 
-                  {/* Error: friendly suggestion + raw message */}
                   {isError && (
-                    <div className="text-xs mt-1 ml-6">
-                      {errorHint && (
-                        <div className="text-red-300">{errorHint}</div>
-                      )}
+                    <div className="text-[11px] mt-1 ml-6">
+                      {errorHint && <div className="text-rose-300">{errorHint}</div>}
                       {conn?.errorMessage && (
-                        <div className="text-red-400/80 mt-0.5">{conn.errorMessage}</div>
+                        <div className="text-rose-400/80 mt-0.5">{conn.errorMessage}</div>
                       )}
                     </div>
                   )}
 
-                  {/* Other (non-Available/Shutdown) API state */}
                   {!connState && !isAvailable && !isShutdown && (
-                    <div className="text-xs text-gray-400 mt-1 ml-6">state: {item.info.state}</div>
+                    <div className="text-[11px] text-slate-400 mt-1 ml-6">
+                      state: {item.info.state}
+                    </div>
                   )}
 
-                  {/* Details disclosure */}
                   {hasDetails && (
                     <button
+                      type="button"
                       onClick={() => toggleDetails(item.info.name)}
-                      className="text-[11px] text-gray-500 hover:text-gray-300 mt-1 ml-6"
+                      className="text-[11px] text-slate-500 hover:text-slate-300 mt-1 ml-6"
                     >
                       {detailsOpen ? "▾ Hide details" : "▸ Show details"}
                     </button>
                   )}
                   {hasDetails && detailsOpen && conn && (
-                    <div className="text-[11px] text-gray-500 mt-1 ml-6 font-mono space-y-0.5">
+                    <div className="text-[11px] text-slate-500 mt-1 ml-6 font-mono space-y-0.5">
                       <div>id: {conn.id}</div>
                       <div>source: {conn.source}</div>
                       <div>state: {conn.connectionState}</div>
                       {conn.progress && <div>phase: {conn.progress.phase}</div>}
                       {conn.errorCode && <div>errorCode: {conn.errorCode}</div>}
                       <div>reconnectAttempts: {conn.reconnectAttempts}</div>
-                      <div>connectedAt: {conn.connectedAt ? new Date(conn.connectedAt).toLocaleString() : "—"}</div>
-                      <div>lastHealthCheck: {conn.lastHealthCheck ? new Date(conn.lastHealthCheck).toLocaleString() : "—"}</div>
+                      <div>
+                        connectedAt:{" "}
+                        {conn.connectedAt
+                          ? new Date(conn.connectedAt).toLocaleString()
+                          : "—"}
+                      </div>
+                      <div>
+                        lastHealthCheck:{" "}
+                        {conn.lastHealthCheck
+                          ? new Date(conn.lastHealthCheck).toLocaleString()
+                          : "—"}
+                      </div>
                     </div>
                   )}
                 </div>
                 <div className="flex gap-2 ml-3 shrink-0">
                   {isConnected && (
                     <button
-                      onClick={() => handleDisconnect(item.info.name)}
-                      className="text-xs px-3 py-1 bg-red-600 hover:bg-red-500 rounded transition-colors"
+                      type="button"
+                      onClick={() => void handleDisconnect(item.info.name)}
+                      className="text-xs px-2.5 py-1 bg-rose-600 hover:bg-rose-500 rounded-md transition-colors"
                     >
                       Disconnect
                     </button>
@@ -465,19 +565,21 @@ export default function CodespacePanel({ authenticated }: Props) {
                   {isError && (
                     <>
                       <button
-                        onClick={() => handleConnect(item.info.name)}
-                        className="text-xs px-3 py-1 bg-yellow-600 hover:bg-yellow-500 rounded transition-colors"
+                        type="button"
+                        onClick={() => void handleConnect(item.info.name)}
+                        className="text-xs px-2.5 py-1 bg-amber-600 hover:bg-amber-500 rounded-md transition-colors"
                       >
                         Reconnect
                       </button>
                       <button
+                        type="button"
                         onClick={() => {
-                          // Tell the manager to evict the entry; without this
-                          // the next refresh() would just re-add it.
                           void api.codespace.dismiss(item.info.name);
-                          setConnections((prev) => prev.filter((c) => c.id !== item.info.name));
+                          setConnections((prev) =>
+                            prev.filter((c) => c.id !== item.info.name),
+                          );
                         }}
-                        className="text-xs px-3 py-1 bg-gray-600 hover:bg-gray-500 rounded transition-colors"
+                        className="text-xs px-2.5 py-1 bg-slate-700 hover:bg-slate-600 rounded-md transition-colors"
                       >
                         Dismiss
                       </button>
@@ -485,16 +587,18 @@ export default function CodespacePanel({ authenticated }: Props) {
                   )}
                   {!connState && isAvailable && (
                     <button
-                      onClick={() => handleConnect(item.info.name)}
-                      className="text-xs px-3 py-1 bg-green-600 hover:bg-green-500 rounded transition-colors"
+                      type="button"
+                      onClick={() => void handleConnect(item.info.name)}
+                      className="text-xs px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 rounded-md transition-colors"
                     >
                       Connect
                     </button>
                   )}
                   {!connState && isShutdown && (
                     <button
-                      onClick={() => handleConnect(item.info.name)}
-                      className="text-xs px-3 py-1 bg-blue-600 hover:bg-blue-500 rounded transition-colors"
+                      type="button"
+                      onClick={() => void handleConnect(item.info.name)}
+                      className="text-xs px-2.5 py-1 bg-blue-600 hover:bg-blue-500 rounded-md transition-colors"
                     >
                       Start & Connect
                     </button>
@@ -505,6 +609,6 @@ export default function CodespacePanel({ authenticated }: Props) {
           );
         })}
       </div>
-    </div>
+    </section>
   );
 }

@@ -47,10 +47,19 @@ import type { CodespaceConnection, CodespaceInfo, GhCliStatus } from "../codespa
 import { claudePlugin } from "../agents/claude";
 import { codexPlugin } from "../agents/codex";
 import {
+  dshPlugin,
+  fetchDshCatalogModels,
+  getDshSyncStatus,
+  syncDshLocalConfig,
+  type DshSyncResult,
+  type DshSyncStatus,
+} from "../agents/dsh";
+import {
   type AgentAppConfig,
   type AgentDescriptor,
   type AgentId,
   type AgentPlugin,
+  type ProxyRoutePlugin,
   type AgentWriteModelOptions,
   describeAgent,
 } from "../agents/types";
@@ -67,6 +76,14 @@ import type { DiagnosticLogLevel, DiagnosticLogSaveResult } from "../shared/type
  * being processed before any additive plugin).
  */
 const AGENTS: readonly AgentPlugin[] = [claudePlugin, codexPlugin];
+
+/**
+ * All HTTP route plugins mounted on ProxyServer. Includes gateway-only
+ * integrations (DeepSeek Harness at `/dsh/v1/*`) without altering `AGENTS`
+ * (which drives local config writers, single-model UI pickers, and Codespace
+ * remote-config scripts).
+ */
+const PROXY_PLUGINS: readonly ProxyRoutePlugin[] = [...AGENTS, dshPlugin];
 
 function getPlugin(agentId: string): AgentPlugin | undefined {
   return AGENTS.find((p) => p.id === agentId);
@@ -301,7 +318,7 @@ async function ensureProxyRunning(): Promise<void> {
   if (proxyServer?.isRunning()) return;
 
   const port = getProxyPort();
-  proxyServer = new ProxyServer(port, AGENTS);
+  proxyServer = new ProxyServer(port, PROXY_PLUGINS);
   proxyServer.setCopilotClient(copilotClient);
   proxyServer.setLogCallback((entry: RequestLogEntry) => {
     console.log(
@@ -954,6 +971,74 @@ export function registerIpcHandlers(): void {
     const manager = getOrCreateCodespaceManager();
     return manager.getConnections();
   });
+
+  // ---- DeepSeek Harness (DSH) read-only inspection & explicit manual sync ----
+  ipcMain.handle("dsh:list-models" satisfies IpcChannels, async () => {
+    const client =
+      copilotClient ?? (tokenManager ? new CopilotClient(tokenManager) : null);
+    if (!client) {
+      return [];
+    }
+    return fetchDshCatalogModels(client);
+  });
+
+  ipcMain.handle("dsh:get-sync-status" satisfies IpcChannels, (): DshSyncStatus => {
+    return getDshSyncStatus();
+  });
+
+  ipcMain.handle(
+    "dsh:sync-config" satisfies IpcChannels,
+    async (
+      _event,
+      options?: { includeLegacy?: boolean; selectedModelIds?: string[] },
+    ): Promise<DshSyncResult> => {
+      const port = proxyServer?.getPort() ?? getProxyPort();
+      const client =
+        copilotClient ?? (tokenManager ? new CopilotClient(tokenManager) : null);
+      if (!client) {
+        const status = getDshSyncStatus();
+        return {
+          ok: false,
+          profile: status.profile,
+          configPath: status.configPath,
+          credentialCreated: false,
+          providersUpdated: [],
+          totalModels: 0,
+          error: "Please sign in with GitHub Copilot before syncing DSH config.",
+        };
+      }
+      try {
+        const models = await fetchDshCatalogModels(client);
+        const result = syncDshLocalConfig({
+          port,
+          models,
+          includeLegacy: options?.includeLegacy === true,
+          ...(Array.isArray(options?.selectedModelIds)
+            ? { selectedModelIds: options.selectedModelIds }
+            : {}),
+        });
+        if (result.ok) {
+          console.info(
+            `[DSH Sync] Synced ${result.totalModels} model(s) across [${result.providersUpdated.join(", ")}] to ${result.configPath}`,
+          );
+        }
+        return result;
+      } catch (error) {
+        const status = getDshSyncStatus();
+        const message = error instanceof Error ? error.message : String(error);
+        console.error("[DSH Sync] Failed:", message);
+        return {
+          ok: false,
+          profile: status.profile,
+          configPath: status.configPath,
+          credentialCreated: false,
+          providersUpdated: [],
+          totalModels: 0,
+          error: message,
+        };
+      }
+    },
+  );
 }
 
 function formatModelPreview(modelIds: string[]): string {

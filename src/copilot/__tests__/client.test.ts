@@ -153,4 +153,31 @@ describe('CopilotClient', () => {
     const headers = fetchMock.mock.calls[0][1].headers as Record<string, string>
     expect(headers['Copilot-Vision-Request']).toBe('true')
   })
+
+  it('ignores null message entries in hasVisionContent and merges optional custom headers', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 'cmpl-2', object: 'chat.completion', created: 0, model: 'gemini-4-neon', choices: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const tokenManager = {
+      getToken: vi.fn().mockResolvedValue('tok-hdr'),
+    } as never
+    const client = new CopilotClient(tokenManager)
+    await client.chatCompletion(
+      {
+        model: 'gemini-4-neon',
+        stream: false,
+        messages: [null as never, { role: 'tool', tool_call_id: 'c1', content: 'ok' }],
+      },
+      { headers: { 'X-Initiator': 'agent' } },
+    )
+
+    const headers = fetchMock.mock.calls[0][1].headers as Record<string, string>
+    expect(headers['X-Initiator']).toBe('agent')
+    expect(headers['Copilot-Vision-Request']).toBeUndefined()
+  })
 })
