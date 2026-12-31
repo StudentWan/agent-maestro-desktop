@@ -107,7 +107,7 @@ const api = {
   dsh: {
     getSyncStatus: () =>
       ipcRenderer.invoke("dsh:get-sync-status" satisfies IpcChannels),
-    syncConfig: (options?: { includeLegacy?: boolean }) =>
+    syncConfig: (options?: { includeLegacy?: boolean; selectedModelIds?: string[] }) =>
       ipcRenderer.invoke("dsh:sync-config" satisfies IpcChannels, options),
   },
 };

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildDshSetupPlan,
   type DshCatalogModel,
@@ -28,7 +28,11 @@ export default function DshGatewayPanel({
   const [setupView, setSetupView] = useState<SetupView>("ui");
   const [includeLegacy, setIncludeLegacy] = useState(false);
 
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const userEditedSelectionRef = useRef(false);
+
   const [syncStatus, setSyncStatus] = useState<DshSyncStatus | null>(null);
+  const [syncStatusLoaded, setSyncStatusLoaded] = useState(false);
   const [confirmSync, setConfirmSync] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<{
@@ -45,6 +49,8 @@ export default function DshGatewayPanel({
       if (status) setSyncStatus(status);
     } catch {
       // Passive detection failure should never block the panel.
+    } finally {
+      setSyncStatusLoaded(true);
     }
   }, []);
 
@@ -92,16 +98,93 @@ export default function DshGatewayPanel({
     return () => clearTimeout(t);
   }, [confirmSync]);
 
-  const setupPlan = useMemo(
+  // All eligible (filtered) models grouped by Responses vs Chat Completions
+  const availablePlan = useMemo(
     () => buildDshSetupPlan(proxyPort, catalogModels, { includeLegacy }),
     [proxyPort, catalogModels, includeLegacy],
   );
 
-  const responsesProvider = setupPlan.providers.find(
+  const existingDshModelIds = useMemo(() => {
+    if (!syncStatus) return [];
+    return syncStatus.configuredProviders.flatMap((p) => p.modelIds ?? []);
+  }, [syncStatus]);
+
+  // Auto-initialize checked models once catalog + syncStatus are ready:
+  // - If DSH already has Agent Maestro configured, preserve those exact models
+  //   so clicking Sync never dumps unwanted models into a curated setup.
+  // - For first-time users, select all clean modern non-internal models.
+  useEffect(() => {
+    if (userEditedSelectionRef.current) return;
+    if (!syncStatusLoaded || catalogModels.length === 0) return;
+
+    const allCatalogIds = new Set(catalogModels.map((m) => m.id));
+    const matchedExisting = existingDshModelIds.filter((id) =>
+      allCatalogIds.has(id),
+    );
+    if (matchedExisting.length > 0) {
+      setSelectedIds(new Set(matchedExisting));
+    } else {
+      const modernDefault = availablePlan.providers.flatMap((p) =>
+        p.models.map((m) => m.id),
+      );
+      setSelectedIds(new Set(modernDefault));
+    }
+  }, [syncStatusLoaded, catalogModels, existingDshModelIds, availablePlan]);
+
+  // Effective plan reflecting ONLY the user's checked models (drives YAML & Sync)
+  const selectedModelIdList = useMemo(() => [...selectedIds], [selectedIds]);
+  const effectivePlan = useMemo(
+    () =>
+      buildDshSetupPlan(proxyPort, catalogModels, {
+        includeLegacy,
+        selectedModelIds: selectedModelIdList,
+      }),
+    [proxyPort, catalogModels, includeLegacy, selectedModelIdList],
+  );
+
+  const availableResponses = availablePlan.providers.find(
     (p) => p.api === "openai-responses",
   );
-  const chatProvider = setupPlan.providers.find(
+  const availableChat = availablePlan.providers.find(
     (p) => p.api === "openai-completions",
+  );
+  const selectedResponsesCount = useMemo(
+    () =>
+      (availableResponses?.models ?? []).filter((m) => selectedIds.has(m.id))
+        .length,
+    [availableResponses, selectedIds],
+  );
+  const selectedChatCount = useMemo(
+    () =>
+      (availableChat?.models ?? []).filter((m) => selectedIds.has(m.id)).length,
+    [availableChat, selectedIds],
+  );
+
+  const toggleModel = useCallback((modelId: string) => {
+    userEditedSelectionRef.current = true;
+    setSyncNotice(null);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(modelId)) next.delete(modelId);
+      else next.add(modelId);
+      return next;
+    });
+  }, []);
+
+  const setGroupSelection = useCallback(
+    (ids: readonly string[], checked: boolean) => {
+      userEditedSelectionRef.current = true;
+      setSyncNotice(null);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) {
+          if (checked) next.add(id);
+          else next.delete(id);
+        }
+        return next;
+      });
+    },
+    [],
   );
 
   const handleSyncToDsh = useCallback(async () => {
@@ -109,12 +192,15 @@ export default function DshGatewayPanel({
     setSyncing(true);
     setSyncNotice(null);
     try {
-      const res = (await api.dsh.syncConfig({ includeLegacy })) as DshSyncResult;
+      const res = (await api.dsh.syncConfig({
+        includeLegacy,
+        selectedModelIds: selectedModelIdList,
+      })) as DshSyncResult;
       if (res.ok) {
         const credHint = res.credentialCreated ? " · placeholder key added" : "";
         setSyncNotice({
           tone: "ok",
-          text: `Synced ${res.totalModels} models (${res.providersUpdated.length} providers) to ${res.profile} profile${credHint}. Backup saved.`,
+          text: `Synced ${res.totalModels} selected model(s) across ${res.providersUpdated.length} provider(s) to ${res.profile} profile${credHint}. Backup saved.`,
         });
         void loadSyncStatus();
       } else {
@@ -131,11 +217,12 @@ export default function DshGatewayPanel({
     } finally {
       setSyncing(false);
     }
-  }, [includeLegacy, loadSyncStatus]);
+  }, [includeLegacy, selectedModelIdList, loadSyncStatus]);
 
   const isAlreadyConfiguredInDsh = Boolean(
     syncStatus && syncStatus.configuredProviders.length > 0,
   );
+  const selectedTotal = effectivePlan.totalModels;
 
   return (
     <section className="bg-slate-900 rounded-xl p-4 border border-slate-800 flex flex-col justify-between gap-3">
@@ -177,7 +264,7 @@ export default function DshGatewayPanel({
           <CopyButton text={baseUrl} label="Copy URL" />
         </div>
 
-        {/* Dual protocol route pills (live modern model counts from this account) */}
+        {/* Dual protocol route tiles (selected / available) */}
         <div className="grid grid-cols-2 gap-2">
           <div className="px-2.5 py-2 rounded-lg bg-slate-950/50 border border-slate-800/80">
             <div className="flex items-center justify-between gap-1">
@@ -188,7 +275,7 @@ export default function DshGatewayPanel({
                 {loading
                   ? "…"
                   : ready
-                    ? `${responsesProvider?.models.length ?? 0}`
+                    ? `${selectedResponsesCount}/${availableResponses?.models.length ?? 0}`
                     : "—"}
               </span>
             </div>
@@ -205,7 +292,7 @@ export default function DshGatewayPanel({
                 {loading
                   ? "…"
                   : ready
-                    ? `${chatProvider?.models.length ?? 0}`
+                    ? `${selectedChatCount}/${availableChat?.models.length ?? 0}`
                     : "—"}
               </span>
             </div>
@@ -216,7 +303,8 @@ export default function DshGatewayPanel({
         </div>
 
         <p className="text-[11px] text-slate-500 leading-relaxed">
-          Multi-model gateway — select models and reasoning effort inside DSH.
+          Pick exact models below before syncing — legacy &amp; internal models
+          are excluded by default.
           {fetchError && (
             <span className="text-amber-400 ml-1">({fetchError})</span>
           )}
@@ -236,7 +324,7 @@ export default function DshGatewayPanel({
         )}
       </div>
 
-      {/* Footer actions + Plan A & Plan B Setup Drawer */}
+      {/* Footer actions + Interactive Setup Drawer */}
       <div className="space-y-2.5 pt-2 border-t border-slate-800/80">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <button
@@ -244,7 +332,7 @@ export default function DshGatewayPanel({
             onClick={() => setShowSetup((v) => !v)}
             className="text-xs text-slate-400 hover:text-slate-200 transition-colors"
           >
-            {showSetup ? "▾ Hide setup guide" : "▸ Setup guide & YAML"}
+            {showSetup ? "▾ Hide setup & models" : "▸ Choose models & setup"}
           </button>
 
           <div className="flex items-center gap-2 ml-auto">
@@ -252,24 +340,28 @@ export default function DshGatewayPanel({
               confirmSync ? (
                 <button
                   type="button"
-                  disabled={syncing}
+                  disabled={syncing || selectedTotal === 0}
                   onClick={() => void handleSyncToDsh()}
                   className="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium transition-colors disabled:opacity-50"
                 >
-                  {syncing ? "Syncing..." : "Confirm sync"}
+                  {syncing ? "Syncing..." : `Confirm sync (${selectedTotal})`}
                 </button>
               ) : (
                 <button
                   type="button"
-                  disabled={syncing || loading || setupPlan.totalModels === 0}
+                  disabled={syncing || loading || selectedTotal === 0}
                   onClick={() => {
                     setSyncNotice(null);
                     setConfirmSync(true);
                   }}
-                  title={`Write Agent Maestro providers into ${syncStatus.configPath} (backup created first)`}
+                  title={`Write ${selectedTotal} checked model(s) into ${syncStatus.configPath} (backup created first)`}
                   className="px-2 py-0.5 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 text-[11px] font-medium transition-colors disabled:opacity-40"
                 >
-                  {syncing ? "Syncing..." : "Sync to DSH"}
+                  {syncing
+                    ? "Syncing..."
+                    : selectedTotal > 0
+                      ? `Sync ${selectedTotal} to DSH`
+                      : "Select models"}
                 </button>
               )
             )}
@@ -288,16 +380,15 @@ export default function DshGatewayPanel({
 
         {showSetup && (
           <div className="space-y-2.5 p-3 rounded-lg bg-slate-950/75 border border-slate-800">
-            {/* Why 2 providers explanation */}
             <p className="text-[11px] text-slate-400 leading-relaxed">
               Copilot separates <span className="text-slate-200">Responses</span>{" "}
               (GPT / Grok / MAI) and{" "}
-              <span className="text-slate-200">Chat Completions</span> (Gemini),
-              while DSH binds one API protocol per custom provider — add both
-              sharing the same Base URL.
+              <span className="text-slate-200">Chat Completions</span> (Gemini).
+              Click models below to toggle which ones appear in YAML and{" "}
+              <span className="text-indigo-300">Sync to DSH</span>.
             </p>
 
-            {/* Mode tabs + legacy toggle */}
+            {/* Mode tabs + legacy/internal toggle */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center bg-slate-900 p-0.5 rounded-md border border-slate-800">
                 <button
@@ -309,7 +400,7 @@ export default function DshGatewayPanel({
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  DSH UI Guide
+                  Pick Models &amp; Guide
                 </button>
                 <button
                   type="button"
@@ -320,11 +411,11 @@ export default function DshGatewayPanel({
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  YAML Snippet
+                  YAML ({selectedTotal})
                 </button>
               </div>
 
-              {(setupPlan.omittedLegacyCount > 0 || includeLegacy) && (
+              {(availablePlan.omittedLegacyCount > 0 || includeLegacy) && (
                 <label className="text-[11px] text-slate-400 flex items-center gap-1.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -332,30 +423,35 @@ export default function DshGatewayPanel({
                     onChange={(e) => setIncludeLegacy(e.target.checked)}
                     className="accent-indigo-500"
                   />
-                  Include legacy
-                  {!includeLegacy && setupPlan.omittedLegacyCount > 0 && (
+                  Show legacy &amp; internal
+                  {!includeLegacy && availablePlan.omittedLegacyCount > 0 && (
                     <span className="text-slate-500 font-mono">
-                      (+{setupPlan.omittedLegacyCount})
+                      (+{availablePlan.omittedLegacyCount})
                     </span>
                   )}
                 </label>
               )}
             </div>
 
-            {setupPlan.providers.length === 0 ? (
+            {availablePlan.providers.length === 0 ? (
               <p className="text-[11px] text-slate-500 py-2">
                 {loading
                   ? "Loading models from your Copilot account…"
-                  : "Sign in and start the proxy to generate setup instructions for your account's models."}
+                  : "Sign in and start the proxy to inspect models available on your Copilot account."}
               </p>
             ) : setupView === "ui" ? (
               <div className="space-y-2">
-                {setupPlan.providers.map((provider, idx) => {
-                  const modelIdsText = provider.models.map((m) => m.id).join("\n");
+                {availablePlan.providers.map((provider, idx) => {
+                  const groupIds = provider.models.map((m) => m.id);
+                  const checkedInGroup = provider.models.filter((m) =>
+                    selectedIds.has(m.id),
+                  );
+                  const checkedIdsText = checkedInGroup.map((m) => m.id).join("\n");
                   const apiLabel =
                     provider.api === "openai-responses"
                       ? "OpenAI Responses"
                       : "OpenAI Completions";
+
                   return (
                     <div
                       key={provider.key}
@@ -384,39 +480,81 @@ export default function DshGatewayPanel({
                           <span className="truncate">
                             <span className="text-slate-500">API Key:</span>{" "}
                             <code className="font-mono text-slate-200">
-                              {setupPlan.placeholderApiKey}
+                              {availablePlan.placeholderApiKey}
                             </code>{" "}
                             <span className="text-slate-500">(any value)</span>
                           </span>
                           <CopyButton
-                            text={setupPlan.placeholderApiKey}
+                            text={availablePlan.placeholderApiKey}
                             label="Copy"
                           />
                         </div>
                       </div>
 
-                      <div className="space-y-1 pt-1 border-t border-slate-800/80">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-500">
-                            Available models ({provider.models.length}):
-                          </span>
-                          <CopyButton text={modelIdsText} label="Copy IDs" />
-                        </div>
-                        <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
-                          {provider.models.map((m) => (
-                            <span
-                              key={m.id}
-                              className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 font-mono text-[10px] text-slate-300"
-                            >
-                              {m.id}
+                      <div className="space-y-1.5 pt-1.5 border-t border-slate-800/80">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-slate-400">
+                            Selected{" "}
+                            <span className="font-mono text-indigo-300">
+                              {checkedInGroup.length}/{provider.models.length}
                             </span>
-                          ))}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setGroupSelection(groupIds, true)}
+                              className="text-[10px] text-slate-400 hover:text-slate-200 transition-colors"
+                            >
+                              All
+                            </button>
+                            <span className="text-slate-700">·</span>
+                            <button
+                              type="button"
+                              onClick={() => setGroupSelection(groupIds, false)}
+                              className="text-[10px] text-slate-400 hover:text-slate-200 transition-colors"
+                            >
+                              None
+                            </button>
+                            {checkedInGroup.length > 0 && (
+                              <CopyButton text={checkedIdsText} label="Copy IDs" />
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pt-0.5">
+                          {provider.models.map((m) => {
+                            const checked = selectedIds.has(m.id);
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                aria-pressed={checked}
+                                onClick={() => toggleModel(m.id)}
+                                title={`${m.name} · ctx ${(m.contextWindow / 1000).toFixed(0)}k · out ${(m.maxTokens / 1000).toFixed(0)}k`}
+                                className={`px-2 py-0.5 rounded-md font-mono text-[10px] border transition-colors flex items-center gap-1 ${
+                                  checked
+                                    ? "bg-indigo-500/20 border-indigo-400/50 text-indigo-100"
+                                    : "bg-slate-950 border-slate-800 text-slate-500 hover:text-slate-300 hover:border-slate-700"
+                                }`}
+                              >
+                                <span className="text-[9px]">
+                                  {checked ? "✓" : "+"}
+                                </span>
+                                <span>{m.id}</span>
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
                   );
                 })}
               </div>
+            ) : selectedTotal === 0 ? (
+              <p className="text-[11px] text-amber-300/90 py-2">
+                Select at least one model in &ldquo;Pick Models &amp; Guide&rdquo;
+                to generate a YAML snippet.
+              </p>
             ) : (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
@@ -424,19 +562,25 @@ export default function DshGatewayPanel({
                     {syncStatus?.configPath ||
                       "~/.dsh/profiles/desktop/cordis.patch.yml"}
                   </span>
-                  <CopyButton text={setupPlan.yamlSnippet} label="Copy YAML" />
+                  <CopyButton
+                    text={effectivePlan.yamlSnippet}
+                    label="Copy YAML"
+                  />
                 </div>
                 <p className="text-[10px] text-slate-500">
-                  Generated dynamically for your Copilot account (
-                  {setupPlan.totalModels} models). In DSH Settings, set any
-                  non-empty placeholder key for{" "}
+                  Includes only your {selectedTotal} checked model(s). Set any
+                  placeholder key for{" "}
                   <code className="font-mono text-slate-400">
-                    {setupPlan.apiKeyEnv}
+                    {effectivePlan.apiKeyEnv}
                   </code>{" "}
-                  — or click <strong className="text-indigo-300">Sync to DSH</strong>.
+                  — or click{" "}
+                  <strong className="text-indigo-300">
+                    Sync {selectedTotal} to DSH
+                  </strong>
+                  .
                 </p>
                 <pre className="max-h-56 overflow-auto bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-[11px] font-mono text-indigo-200/90 leading-relaxed">
-                  {setupPlan.yamlSnippet}
+                  {effectivePlan.yamlSnippet}
                 </pre>
               </div>
             )}

@@ -49,6 +49,7 @@ export interface DshSyncStatus {
     api?: string;
     baseURL?: string;
     modelCount: number;
+    modelIds: string[];
   }>;
   hasCredentialRef: boolean;
 }
@@ -134,11 +135,21 @@ export function getDshSyncStatus(options?: {
               | { api?: string; baseURL?: string; models?: unknown[] }
               | undefined;
             if (p && typeof p === "object") {
+              const modelIds = Array.isArray(p.models)
+                ? p.models
+                    .map((m) =>
+                      m && typeof m === "object" && typeof (m as { id?: unknown }).id === "string"
+                        ? (m as { id: string }).id
+                        : null,
+                    )
+                    .filter((id): id is string => Boolean(id))
+                : [];
               configuredProviders.push({
                 key,
                 api: typeof p.api === "string" ? p.api : undefined,
                 baseURL: typeof p.baseURL === "string" ? p.baseURL : undefined,
-                modelCount: Array.isArray(p.models) ? p.models.length : 0,
+                modelCount: modelIds.length,
+                modelIds,
               });
             }
           }
@@ -183,12 +194,14 @@ export function syncDshLocalConfig(params: {
   port: number;
   models: readonly DshCatalogModel[];
   includeLegacy?: boolean;
+  selectedModelIds?: readonly string[];
   dshHomeDir?: string;
   profile?: string;
 }): DshSyncResult {
   const { profile, configPath, credentialsPath } = resolveDshPaths(params);
   const plan = buildDshSetupPlan(params.port, params.models, {
     includeLegacy: params.includeLegacy,
+    selectedModelIds: params.selectedModelIds,
   });
 
   if (plan.providers.length === 0) {

@@ -981,7 +981,7 @@ export function registerIpcHandlers(): void {
     "dsh:sync-config" satisfies IpcChannels,
     async (
       _event,
-      options?: { includeLegacy?: boolean },
+      options?: { includeLegacy?: boolean; selectedModelIds?: string[] },
     ): Promise<DshSyncResult> => {
       const port = proxyServer?.getPort() ?? getProxyPort();
       if (!copilotClient) {
@@ -1002,6 +1002,9 @@ export function registerIpcHandlers(): void {
           port,
           models,
           includeLegacy: options?.includeLegacy === true,
+          ...(Array.isArray(options?.selectedModelIds)
+            ? { selectedModelIds: options.selectedModelIds }
+            : {}),
         });
         if (result.ok) {
           console.info(

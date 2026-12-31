@@ -51,6 +51,8 @@ export interface DshSetupPlan {
 const DATED_SNAPSHOT_RE = /-\d{4}-\d{2}-\d{2}$/;
 const LEGACY_MODEL_ID_RE =
   /^(?:gpt-3\.5|gpt-4(?:\b|-|o|1|\.)|o1(?:-|$)|claude-3\.5|claude-3-)/i;
+const INTERNAL_MODEL_RE =
+  /(?:^|[-_\s(])internal(?:\s+only)?(?:[-_\s)]|$)|experimental-internal/i;
 const RESPONSES_PREFERRED_RE = /^(?:gpt-[5-9]|o[1-9]|codex|grok-|mai-)/i;
 
 const DSH_DIRECT_EFFORTS = new Set([
@@ -71,6 +73,13 @@ export function isLegacyDshModel(model: DshCatalogModel): boolean {
   if (model.picker_enabled === false) return true;
   if (DATED_SNAPSHOT_RE.test(model.id)) return true;
   if (LEGACY_MODEL_ID_RE.test(model.id)) return true;
+  if (
+    INTERNAL_MODEL_RE.test(model.id) ||
+    (typeof model.display_name === "string" &&
+      INTERNAL_MODEL_RE.test(model.display_name))
+  ) {
+    return true;
+  }
   if (
     !Array.isArray(model.supported_endpoints) ||
     model.supported_endpoints.length === 0
@@ -203,15 +212,24 @@ function renderDshYamlSnippet(providers: readonly DshProviderConfigEntry[]): str
 export function buildDshSetupPlan(
   port: number,
   catalogModels: readonly DshCatalogModel[],
-  options?: { includeLegacy?: boolean },
+  options?: { includeLegacy?: boolean; selectedModelIds?: readonly string[] },
 ): DshSetupPlan {
   const baseURL = `http://127.0.0.1:${port}/dsh/v1`;
   const includeLegacy = options?.includeLegacy === true;
 
   const modernModels = catalogModels.filter((m) => !isLegacyDshModel(m));
-  const selected =
+  const eligible =
     includeLegacy || modernModels.length === 0 ? [...catalogModels] : modernModels;
-  const omittedLegacyCount = Math.max(0, catalogModels.length - selected.length);
+  const omittedLegacyCount = Math.max(0, catalogModels.length - eligible.length);
+
+  let selected: DshCatalogModel[];
+  if (Array.isArray(options?.selectedModelIds)) {
+    const wanted = new Set(options.selectedModelIds);
+    // Preserve catalog order and allow explicitly chosen IDs even if legacy
+    selected = catalogModels.filter((m) => wanted.has(m.id));
+  } else {
+    selected = eligible;
+  }
 
   const responsesModels: DshProviderModelEntry[] = [];
   const chatModels: DshProviderModelEntry[] = [];

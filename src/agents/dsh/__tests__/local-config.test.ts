@@ -80,6 +80,22 @@ const SAMPLE_MODELS: DshCatalogModel[] = [
     max_output_tokens: 16384,
     picker_enabled: false,
   },
+  {
+    id: "gpt-5.6-sol-fast",
+    display_name: "GPT-5.6 Sol Fast (Internal only)",
+    context_window: 922000,
+    max_output_tokens: 128000,
+    supported_endpoints: ["/responses"],
+    picker_enabled: true,
+  },
+  {
+    id: "mai-experimental-internal-1p",
+    display_name: "MAI-Experimental (Internal)",
+    context_window: 917504,
+    max_output_tokens: 131072,
+    supported_endpoints: ["/responses"],
+    picker_enabled: true,
+  },
 ];
 
 describe("DSH dynamic setup plan & local config sync", () => {
@@ -97,7 +113,7 @@ describe("DSH dynamic setup plan & local config sync", () => {
   it("dynamically splits models by protocol, filters legacy by default, and emits valid YAML", () => {
     const plan = buildDshSetupPlan(23337, SAMPLE_MODELS);
 
-    expect(plan.omittedLegacyCount).toBe(1);
+    expect(plan.omittedLegacyCount).toBe(3);
     expect(plan.totalModels).toBe(4);
     expect(plan.providers).toHaveLength(2);
 
@@ -129,7 +145,19 @@ describe("DSH dynamic setup plan & local config sync", () => {
     // Opting into includeLegacy brings back dated snapshot models
     const withLegacy = buildDshSetupPlan(23337, SAMPLE_MODELS, { includeLegacy: true });
     expect(withLegacy.omittedLegacyCount).toBe(0);
-    expect(withLegacy.totalModels).toBe(5);
+    expect(withLegacy.totalModels).toBe(7);
+
+    // Explicit selectedModelIds writes ONLY the user's checked models
+    const picked = buildDshSetupPlan(23337, SAMPLE_MODELS, {
+      selectedModelIds: ["gpt-6.2-sol", "grok-4.7", "gemini-4-neon"],
+    });
+    expect(picked.totalModels).toBe(3);
+    expect(
+      picked.providers.find((p) => p.key === DSH_RESPONSE_PROVIDER_KEY)?.models.map((m) => m.id),
+    ).toEqual(["gpt-6.2-sol", "grok-4.7"]);
+    expect(
+      picked.providers.find((p) => p.key === DSH_CHAT_PROVIDER_KEY)?.models.map((m) => m.id),
+    ).toEqual(["gemini-4-neon"]);
   });
 
   it("omits empty protocol provider when an account only has Responses models", () => {
@@ -235,7 +263,26 @@ describe("DSH dynamic setup plan & local config sync", () => {
     expect(afterStatus.configuredProviders[0].baseURL).toBe(
       "http://127.0.0.1:23338/dsh/v1",
     );
+    expect(afterStatus.configuredProviders[0].modelIds).toEqual([
+      "gpt-6.2-sol",
+      "grok-4.7",
+    ]);
     expect(afterStatus.hasCredentialRef).toBe(true);
+
+    // Syncing with selectedModelIds narrows the written models cleanly
+    const res3 = syncDshLocalConfig({
+      port: 23338,
+      models: SAMPLE_MODELS,
+      selectedModelIds: ["grok-4.7", "gemini-4-neon"],
+      dshHomeDir: dshHome,
+    });
+    expect(res3.ok).toBe(true);
+    expect(res3.totalModels).toBe(2);
+    const status3 = getDshSyncStatus({ dshHomeDir: dshHome });
+    expect(status3.configuredProviders.flatMap((p) => p.modelIds)).toEqual([
+      "grok-4.7",
+      "gemini-4-neon",
+    ]);
   });
 
   it("refuses safely when existing cordis.patch.yml has invalid non-list root", () => {
