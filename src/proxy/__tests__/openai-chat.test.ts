@@ -1,0 +1,195 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { Hono } from "hono";
+import { registerOpenAIChatRoutes } from "../routes/openai-chat";
+import { createRequestLogger } from "../middleware/request-logger";
+import { CopilotUpstreamError } from "../../copilot/upstream-error";
+import type { CopilotClient } from "../../copilot/client";
+
+const mockFetch = vi.fn();
+vi.stubGlobal("fetch", mockFetch);
+
+function makeClient(overrides: Partial<{
+  chatCompletion: ReturnType<typeof vi.fn>;
+  chatCompletionStream: ReturnType<typeof vi.fn>;
+  getTokenBundle: ReturnType<typeof vi.fn>;
+}> = {}): CopilotClient {
+  const getTokenBundle =
+    overrides.getTokenBundle ??
+    vi.fn().mockResolvedValue({
+      token: "jwt-token",
+      expiresAt: Math.floor(Date.now() / 1000) + 1800,
+      baseUrl: "https://api.individual.githubcopilot.com",
+    });
+  return {
+    chatCompletion: overrides.chatCompletion ?? vi.fn(),
+    chatCompletionStream: overrides.chatCompletionStream ?? vi.fn(),
+    getTokenManager: () => ({ getTokenBundle }),
+  } as unknown as CopilotClient;
+}
+
+describe("generic OpenAI Chat Completions routes (/openai/v1/*)", () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  it("returns 401 when not authenticated", async () => {
+    const app = new Hono();
+    registerOpenAIChatRoutes(app, () => null);
+
+    const modelsRes = await app.request("/openai/v1/models");
+    expect(modelsRes.status).toBe(401);
+
+    const chatRes = await app.request("/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-neon", messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(chatRes.status).toBe(401);
+  });
+
+  it("lists chat-completions-capable models with context_window and max_output_tokens metadata", async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () =>
+        Promise.resolve({
+          data: [
+            {
+              id: "gemini-4-neon",
+              name: "Gemini 4 Neon",
+              supported_endpoints: ["/chat/completions"],
+              capabilities: {
+                type: "chat",
+                limits: { max_prompt_tokens: 1048576, max_output_tokens: 65536 },
+              },
+            },
+            {
+              id: "gpt-6.2-sol",
+              name: "GPT-6.2 Sol",
+              supported_endpoints: ["/responses"],
+              capabilities: {
+                type: "chat",
+                limits: { max_prompt_tokens: 1050000, max_output_tokens: 128000 },
+              },
+            },
+            {
+              id: "text-embedding-3-large",
+              name: "Embedding",
+              capabilities: { type: "embeddings" },
+            },
+          ],
+        }),
+    });
+
+    const app = new Hono();
+    registerOpenAIChatRoutes(app, () => makeClient());
+
+    const res = await app.request("/openai/v1/models");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.object).toBe("list");
+    expect(body.data).toHaveLength(1);
+    expect(body.data[0]).toMatchObject({
+      id: "gemini-4-neon",
+      display_name: "Gemini 4 Neon",
+      context_window: 1048576,
+      max_output_tokens: 65536,
+    });
+  });
+
+  it("normalizes max_completion_tokens to max_tokens and forwards non-streaming completion", async () => {
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "chatcmpl-1",
+      object: "chat.completion",
+      created: 1700000000,
+      model: "gemini-4-neon",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 15, completion_tokens: 4, total_tokens: 19 },
+    });
+
+    const app = new Hono();
+    registerOpenAIChatRoutes(app, () => makeClient({ chatCompletion }));
+
+    const res = await app.request("/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        messages: [{ role: "user", content: "hello" }],
+        max_completion_tokens: 2048,
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.choices[0].message.content).toBe("ok");
+    const sent = chatCompletion.mock.calls[0]?.[0];
+    expect(sent.max_tokens).toBe(2048);
+    expect(sent).not.toHaveProperty("max_completion_tokens");
+    expect(chatCompletion.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("streams SSE passthrough, injects stream_options.include_usage, and updates request log usage", async () => {
+    const encoder = new TextEncoder();
+    const sse =
+      'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n' +
+      'data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":33,"completion_tokens":7,"total_tokens":40}}\n\n' +
+      "data: [DONE]\n\n";
+
+    const chatCompletionStream = vi.fn().mockResolvedValue({
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(sse));
+          controller.close();
+        },
+      }),
+    } as unknown as Response);
+
+    const logged: Array<Record<string, unknown>> = [];
+    const app = new Hono();
+    app.use("*", createRequestLogger((entry) => logged.push(entry as unknown as Record<string, unknown>)));
+    registerOpenAIChatRoutes(app, () => makeClient({ chatCompletionStream }));
+
+    const res = await app.request("/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain('"content":"hi"');
+    expect(text).toContain("data: [DONE]");
+    const sent = chatCompletionStream.mock.calls[0]?.[0];
+    expect(sent.stream_options).toEqual({ include_usage: true });
+    const latest = logged[logged.length - 1];
+    expect(latest?.inputTokens).toBe(33);
+    expect(latest?.outputTokens).toBe(7);
+  });
+
+  it("preserves upstream HTTP status codes such as 429 instead of collapsing to 502", async () => {
+    const chatCompletion = vi.fn().mockRejectedValue(
+      new CopilotUpstreamError("Copilot API error (429)", 429, "rate limit exceeded"),
+    );
+
+    const app = new Hono();
+    registerOpenAIChatRoutes(app, () => makeClient({ chatCompletion }));
+
+    const res = await app.request("/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(res.status).toBe(429);
+    const body = await res.json();
+    expect(body.error.message).toContain("rate limit exceeded");
+  });
+});
