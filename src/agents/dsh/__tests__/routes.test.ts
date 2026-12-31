@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { Hono } from "hono";
 import { dshPlugin } from "../index";
+import { registerDshRoutes } from "../routes";
 import { createRequestLogger } from "../../../proxy/middleware/request-logger";
 import { CopilotUpstreamError } from "../../../copilot/upstream-error";
 import type { CopilotClient } from "../../../copilot/client";
@@ -377,5 +378,361 @@ describe("DeepSeek Harness gateway plugin (/dsh/v1/*)", () => {
       body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi", stream: true }),
     });
     expect(rateLimited.status).toBe(429);
+    const errBody = await rateLimited.json();
+    expect(errBody.error.message).toBe("slow down");
+  });
+
+  it("sets X-Initiator=user vs X-Initiator=agent accurately on both /chat/completions and /responses", async () => {
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "c",
+      object: "chat.completion",
+      created: 1,
+      model: "gemini-4-neon",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    });
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ id: "r1", output: [] }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ id: "r2", output: [] }),
+      });
+
+    const app = new Hono();
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletion }));
+
+    await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        messages: [
+          { role: "user", content: "call tool" },
+          { role: "assistant", content: null, tool_calls: [] },
+          { role: "tool", tool_call_id: "c1", content: "done" },
+        ],
+      }),
+    });
+    expect(chatCompletion.mock.calls[0]?.[1]?.headers?.["X-Initiator"]).toBe("user");
+    expect(chatCompletion.mock.calls[1]?.[1]?.headers?.["X-Initiator"]).toBe("agent");
+
+    await app.request("/dsh/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi" }),
+    });
+    await app.request("/dsh/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-6.2-sol",
+        input: [
+          { role: "user", content: "call tool" },
+          { type: "function_call_output", call_id: "c1", output: "ok" },
+        ],
+      }),
+    });
+    expect(mockFetch.mock.calls[0]?.[1]?.headers?.["X-Initiator"]).toBe("user");
+    expect(mockFetch.mock.calls[1]?.[1]?.headers?.["X-Initiator"]).toBe("agent");
+  });
+
+  it("normalizes Gemini root anyOf/oneOf and WorkIQ tool schemas on /dsh/v1/chat/completions", async () => {
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "c-schema",
+      object: "chat.completion",
+      created: 1,
+      model: "gemini-4-neon",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    });
+    const app = new Hono();
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletion }));
+
+    const res = await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        stream_options: { include_usage: true },
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "attach",
+              parameters: {
+                type: "object",
+                anyOf: [
+                  { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+                  { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+                ],
+              },
+            },
+          },
+        ],
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const sent = chatCompletion.mock.calls[0]?.[0];
+    // Non-streaming requests must strip stream_options
+    expect(sent).not.toHaveProperty("stream_options");
+    const params = sent.tools[0].function.parameters;
+    expect(params.type).toBe("object");
+    expect(params.anyOf).toBeUndefined();
+    expect(params.properties).toHaveProperty("path");
+    expect(params.properties).toHaveProperty("url");
+  });
+
+  it("rejects null/non-object entries in messages with 400 and unwraps structured upstream JSON errors", async () => {
+    const chatCompletion = vi.fn().mockRejectedValue(
+      new CopilotUpstreamError(
+        "Copilot API error (400)",
+        400,
+        '{"error":{"message":"The requested model is not supported.","code":"model_not_supported","param":"model","type":"invalid_request_error"}}',
+      ),
+    );
+    const app = new Hono();
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletion }));
+
+    const nullMsgRes = await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-neon", messages: [null] }),
+    });
+    expect(nullMsgRes.status).toBe(400);
+    expect((await nullMsgRes.json()).error.code).toBe("invalid_messages");
+    expect(chatCompletion).not.toHaveBeenCalled();
+
+    const badModelRes = await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "unknown-model",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(badModelRes.status).toBe(400);
+    expect(await badModelRes.json()).toEqual({
+      error: {
+        type: "invalid_request_error",
+        code: "model_not_supported",
+        param: "model",
+        message: "The requested model is not supported.",
+      },
+    });
+  });
+
+  it("does not overwrite estimated inputTokens with zero placeholder usage chunks during ChatCompletions SSE", async () => {
+    const encoder = new TextEncoder();
+    const sse =
+      'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}\n\n';
+    const chatCompletionStream = vi.fn().mockResolvedValue({
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(sse));
+          controller.close();
+        },
+      }),
+    } as unknown as Response);
+
+    const logged: Array<Record<string, unknown>> = [];
+    const app = new Hono();
+    app.use("*", createRequestLogger((entry) => logged.push(entry as unknown as Record<string, unknown>)));
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletionStream }));
+
+    const res = await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: true,
+        messages: [{ role: "user", content: "hello world test prompt" }],
+      }),
+    });
+    expect(res.status).toBe(200);
+    await res.text();
+    const latest = logged[logged.length - 1];
+    expect(typeof latest?.inputTokens).toBe("number");
+    expect((latest?.inputTokens as number) > 0).toBe(true);
+  });
+
+  it("compresses large inline images and retries on 413 for /dsh/v1/chat/completions", async () => {
+    const bigUrl = "data:image/png;base64," + "A".repeat(1_200_000);
+    const smallUrl = "data:image/jpeg;base64," + "B".repeat(50_000);
+    const compressor = vi.fn().mockReturnValue(smallUrl);
+    const chatCompletion = vi
+      .fn()
+      .mockRejectedValueOnce(new CopilotUpstreamError("Copilot API error (413)", 413, "Request Entity Too Large"))
+      .mockResolvedValueOnce({
+        id: "c-413-ok",
+        object: "chat.completion",
+        created: 1,
+        model: "gemini-4-neon",
+        choices: [{ index: 0, message: { role: "assistant", content: "recovered" }, finish_reason: "stop" }],
+      });
+
+    const app = new Hono();
+    registerDshRoutes(app, () => makeClient({ chatCompletion }), {
+      compressInlineImage: compressor,
+    });
+
+    const res = await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "look" },
+              { type: "image_url", image_url: { url: bigUrl } },
+            ],
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect((await res.json()).choices[0].message.content).toBe("recovered");
+    expect(compressor).toHaveBeenCalled();
+    // First attempt used proactively compressed image; second attempt omitted it after 413
+    expect(chatCompletion).toHaveBeenCalledTimes(2);
+    expect(chatCompletion.mock.calls[0]?.[0].messages[0].content[1].image_url.url).toBe(smallUrl);
+    expect(chatCompletion.mock.calls[1]?.[0].messages[0].content[1]).toEqual({
+      type: "text",
+      text: "[Earlier image omitted to stay within upstream request size limit]",
+    });
+  });
+
+  it("recovers once from unverifiable encrypted_content history on /dsh/v1/responses and stabilizes shifting item IDs", async () => {
+    const encoder = new TextEncoder();
+    const shiftingSse =
+      'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}\n\n' +
+      'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_shifted","type":"reasoning","summary":[]}}\n\n' +
+      'event: response.completed\ndata: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_ok","output":[{"id":"rs_shifted_2","type":"reasoning","encrypted_content":"enc_ok"}],"usage":{"input_tokens":12,"output_tokens":5}}}\n\n';
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        text: () =>
+          Promise.resolve(
+            '{"error":{"message":"The encrypted content for item rs_foreign could not be verified. Reason: Encrypted content could not be decrypted or parsed.","code":"invalid_request_body"}}',
+          ),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(shiftingSse));
+            controller.close();
+          },
+        }),
+      });
+
+    const app = new Hono();
+    dshPlugin.registerRoutes(app, () => makeClient());
+
+    const res = await app.request("/dsh/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-6.2-sol",
+        stream: true,
+        input: [
+          { role: "user", content: "hi" },
+          { id: "rs_foreign", type: "reasoning", encrypted_content: "bad_cipher", summary: [] },
+          { id: "msg_old", type: "message", role: "assistant", content: [{ type: "output_text", text: "hey" }] },
+          { role: "user", content: "continue" },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const sseText = await res.text();
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const retryBody = JSON.parse(mockFetch.mock.calls[1][1].body);
+    expect(retryBody.input.some((i: { type?: string }) => i.type === "reasoning")).toBe(false);
+    expect(retryBody.input[1]).not.toHaveProperty("id");
+    // All output_index 0 IDs must be stabilized to the first observed ID ("rs_1")
+    expect(sseText).toContain('"id":"rs_1"');
+    expect(sseText).not.toContain('"rs_shifted"');
+    expect(sseText).not.toContain('"rs_shifted_2"');
+  });
+
+  it("validates ?endpoint, caches /dsh/v1/models with ?refresh=1 bypass, falls back on 404, and returns reasoning_efforts", async () => {
+    mockFetch
+      .mockResolvedValueOnce({ ok: false, status: 404, text: () => Promise.resolve("not found") })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            data: [
+              {
+                id: "gpt-6.2-sol",
+                name: "GPT-6.2 Sol",
+                supported_endpoints: ["/responses"],
+                capabilities: {
+                  type: "chat",
+                  supports: { reasoning_effort: ["low", "medium", "high", "xhigh", "max"] },
+                  limits: { max_prompt_tokens: 1050000, max_output_tokens: 128000 },
+                },
+              },
+            ],
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ data: [] }),
+      });
+
+    const app = new Hono();
+    registerDshRoutes(app, () => makeClient(), { modelsCacheTtlMs: 30_000 });
+
+    const badFilter = await app.request("/dsh/v1/models?endpoint=bogus");
+    expect(badFilter.status).toBe(400);
+    expect((await badFilter.json()).error.code).toBe("invalid_endpoint");
+
+    const first = await app.request("/dsh/v1/models");
+    expect(first.status).toBe(200);
+    const firstBody = await first.json();
+    expect(firstBody.data[0].reasoning_efforts).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFetch.mock.calls[1][0]).toBe("https://api.githubcopilot.com/models");
+
+    // Second call uses cache (no extra fetch)
+    const cached = await app.request("/dsh/v1/models?endpoint=responses");
+    expect(cached.status).toBe(200);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    // ?refresh=1 bypasses cache
+    const refreshed = await app.request("/dsh/v1/models?refresh=1");
+    expect(refreshed.status).toBe(200);
+    expect((await refreshed.json()).data).toHaveLength(0);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
   });
 });

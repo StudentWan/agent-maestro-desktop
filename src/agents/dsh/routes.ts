@@ -11,6 +11,18 @@ import {
   CopilotUpstreamError,
   truncateUpstreamBody,
 } from "../../copilot/upstream-error";
+import { normalizeGeminiToolSchema } from "../../copilot/gemini-tool-schema";
+import type { InlineImageCompressor } from "../../copilot/inline-image-compressor";
+import {
+  compressLargeChatInlineImages,
+  compressLargeInlineImages,
+  hasEncryptedCompactionItem,
+  isHistoryOwnershipError,
+  prepareHistoryRecovery,
+  pruneOldChatInlineImages,
+  pruneOldInlineImages,
+} from "../../copilot/responses-history";
+import { createResponsesItemIdStabilizer } from "../../copilot/responses-stream-id";
 import {
   APP_USER_AGENT,
   COPILOT_DEFAULT_API_BASE_URL,
@@ -18,17 +30,31 @@ import {
   EDITOR_VERSION,
 } from "../../shared/constants";
 
+const LEGACY_COPILOT_MODELS_URL = "https://api.githubcopilot.com/models";
+const DEFAULT_MODELS_CACHE_TTL_MS = 30_000;
+const GEMINI_MODEL_RE = /^(google\/)?gemini-/i;
+
 interface RawCopilotModel {
   id: string;
   name?: string;
   supported_endpoints?: string[];
   capabilities?: {
     type?: string;
+    supports?: {
+      reasoning_effort?: string[];
+    };
     limits?: {
       max_prompt_tokens?: number;
       max_output_tokens?: number;
     };
   };
+}
+
+export interface DshRoutesOptions {
+  /** Override inline image compressor (mainly for deterministic unit tests). */
+  compressInlineImage?: InlineImageCompressor;
+  /** Model catalog cache TTL in ms (defaults to 30s; 0 disables caching). */
+  modelsCacheTtlMs?: number;
 }
 
 const STRIPPED_RESPONSES_FIELDS = [
@@ -45,7 +71,52 @@ const STRIPPED_RESPONSES_FIELDS = [
   "service_tier",
   "user",
   "metadata",
+  "client_metadata",
 ] as const;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Determine whether a ChatCompletions request is user-initiated or an agent
+ * follow-up turn (e.g. submitting tool results after an assistant tool call).
+ * Copilot uses `X-Initiator: agent` so multi-step tool loops do not burn a
+ * new user premium request on every intermediate step.
+ */
+export function inferChatInitiator(messages: unknown[]): "user" | "agent" {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (!isPlainObject(msg)) continue;
+    return msg.role === "user" ? "user" : "agent";
+  }
+  return "user";
+}
+
+/**
+ * Determine whether a Responses API request is user-initiated or an agent
+ * follow-up turn (e.g. trailing `function_call_output` / assistant item).
+ */
+export function inferResponsesInitiator(input: unknown): "user" | "agent" {
+  if (typeof input === "string") return "user";
+  if (!Array.isArray(input) || input.length === 0) return "user";
+  for (let i = input.length - 1; i >= 0; i--) {
+    const item = input[i];
+    if (!isPlainObject(item)) continue;
+    const itemType = typeof item.type === "string" ? item.type : undefined;
+    if (
+      itemType === "function_call_output" ||
+      itemType === "custom_tool_call_output" ||
+      itemType === "function_call" ||
+      itemType === "custom_tool_call" ||
+      itemType === "reasoning"
+    ) {
+      return "agent";
+    }
+    return item.role === "user" ? "user" : "agent";
+  }
+  return "user";
+}
 
 function hasResponsesVisionInput(body: Record<string, unknown>): boolean {
   const input = body.input;
@@ -112,11 +183,106 @@ function resolveUpstreamStatus(
   return status >= 400 && status < 500 ? 400 : 502;
 }
 
+/**
+ * Unwrap an upstream OpenAI-style `{ error: { type, code, param, message } }`
+ * payload when present so callers (like DSH's `pi-ai` error classifier) see
+ * structured `code`/`param`/`message` instead of a double-JSON-encoded string.
+ */
+function formatUpstreamErrorPayload(
+  error: CopilotUpstreamError,
+  fallbackMessage: string,
+): {
+  error: {
+    type: string;
+    message: string;
+    code?: string;
+    param?: string;
+  };
+} {
+  const defaultType =
+    error.status >= 400 && error.status < 500
+      ? "invalid_request_error"
+      : "api_error";
+  const rawBody = error.body?.trim() ?? "";
+
+  if (rawBody.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawBody) as { error?: unknown };
+      if (isPlainObject(parsed.error)) {
+        const inner = parsed.error;
+        const innerMessage =
+          typeof inner.message === "string" && inner.message.trim().length > 0
+            ? inner.message.trim()
+            : null;
+        if (innerMessage) {
+          const innerType =
+            typeof inner.type === "string" && inner.type.trim().length > 0
+              ? inner.type.trim()
+              : defaultType;
+          const innerCode =
+            typeof inner.code === "string" && inner.code.trim().length > 0
+              ? inner.code.trim()
+              : undefined;
+          const innerParam =
+            typeof inner.param === "string" && inner.param.trim().length > 0
+              ? inner.param.trim()
+              : undefined;
+          return {
+            error: {
+              type: innerType,
+              ...(innerCode ? { code: innerCode } : {}),
+              ...(innerParam ? { param: innerParam } : {}),
+              message: innerMessage,
+            },
+          };
+        }
+      }
+    } catch {
+      // Fall through to plain-text formatting below.
+    }
+  }
+
+  return {
+    error: {
+      type: defaultType,
+      message: rawBody || fallbackMessage,
+    },
+  };
+}
+
+function normalizeGeminiChatTools(
+  model: string,
+  tools: unknown,
+): unknown {
+  if (!GEMINI_MODEL_RE.test(model) || !Array.isArray(tools)) {
+    return tools;
+  }
+  let changed = false;
+  const normalized = tools.map((tool) => {
+    if (!isPlainObject(tool) || tool.type !== "function" || !isPlainObject(tool.function)) {
+      return tool;
+    }
+    const fn = tool.function;
+    if (!isPlainObject(fn.parameters)) {
+      return tool;
+    }
+    changed = true;
+    return {
+      ...tool,
+      function: {
+        ...fn,
+        parameters: normalizeGeminiToolSchema(fn.parameters),
+      },
+    };
+  });
+  return changed ? normalized : tools;
+}
+
 function normalizeChatRequest(
   raw: Record<string, unknown>,
   isStream: boolean,
 ): CopilotCompletionRequest {
-  const { max_completion_tokens, ...rest } = raw;
+  const { max_completion_tokens, stream_options, ...rest } = raw;
   const req = {
     ...rest,
     stream: isStream,
@@ -133,8 +299,17 @@ function normalizeChatRequest(
     req.max_tokens = max_completion_tokens;
   }
 
-  if (isStream && !req.stream_options) {
-    req.stream_options = { include_usage: true };
+  if (isStream) {
+    req.stream_options = isPlainObject(stream_options)
+      ? (stream_options as CopilotCompletionRequest["stream_options"])
+      : { include_usage: true };
+  }
+
+  if (Array.isArray(req.tools)) {
+    req.tools = normalizeGeminiChatTools(
+      req.model,
+      req.tools,
+    ) as CopilotCompletionRequest["tools"];
   }
 
   return req;
@@ -153,7 +328,19 @@ function normalizeChatRequest(
 export function registerDshRoutes(
   app: Hono,
   getClient: () => CopilotClient | null,
+  options?: DshRoutesOptions,
 ): void {
+  const modelsCacheTtlMs = options?.modelsCacheTtlMs ?? DEFAULT_MODELS_CACHE_TTL_MS;
+  let modelsCache: {
+    key: string;
+    expiresAt: number;
+    models: RawCopilotModel[];
+  } | null = null;
+  let modelsInFlight: {
+    key: string;
+    promise: Promise<RawCopilotModel[]>;
+  } | null = null;
+
   app.get("/dsh/v1/models", async (c: Context) => {
     const client = getClient();
     if (!client) {
@@ -170,43 +357,108 @@ export function registerDshRoutes(
       );
     }
 
+    const endpointFilter = c.req.query("endpoint")?.trim();
+    if (
+      endpointFilter &&
+      endpointFilter !== "chat" &&
+      endpointFilter !== "responses"
+    ) {
+      return c.json(
+        {
+          error: {
+            type: "invalid_request_error",
+            code: "invalid_endpoint",
+            param: "endpoint",
+            message: `Unsupported endpoint filter "${endpointFilter}". Expected "chat" or "responses".`,
+          },
+        },
+        400,
+      );
+    }
+
+    const forceRefresh = c.req.query("refresh") === "1";
+
     try {
       const tokenManager = client.getTokenManager();
       const bundle = await tokenManager.getTokenBundle();
       const baseUrl = (bundle.baseUrl || COPILOT_DEFAULT_API_BASE_URL)
         .trim()
         .replace(/\/+$/, "");
-      const res = await fetch(`${baseUrl}/models`, {
-        headers: {
-          Authorization: `Bearer ${bundle.token}`,
-          Accept: "application/json",
-          "Editor-Version": EDITOR_VERSION,
-          "Editor-Plugin-Version": EDITOR_PLUGIN_VERSION,
-          "User-Agent": APP_USER_AGENT,
-          "Openai-Organization": "github-copilot",
-          "Copilot-Integration-Id": "vscode-chat",
-        },
-      });
-      if (!res.ok) {
-        const body = await res.text();
-        return c.json(
-          {
-            error: {
-              type: "api_error",
-              code: "models_fetch_failed",
-              message: `Failed to fetch models (${res.status}): ${body.slice(0, 300)}`,
-            },
-          },
-          resolveUpstreamStatus(res.status),
-        );
+      const cacheKey = `${baseUrl}\0${bundle.token}`;
+      const now = Date.now();
+
+      let rawModels: RawCopilotModel[];
+      if (
+        !forceRefresh &&
+        modelsCacheTtlMs > 0 &&
+        modelsCache &&
+        modelsCache.key === cacheKey &&
+        modelsCache.expiresAt > now
+      ) {
+        rawModels = modelsCache.models;
+      } else {
+        const fetchCatalog = async (): Promise<RawCopilotModel[]> => {
+          const headers = {
+            Authorization: `Bearer ${bundle.token}`,
+            Accept: "application/json",
+            "Editor-Version": EDITOR_VERSION,
+            "Editor-Plugin-Version": EDITOR_PLUGIN_VERSION,
+            "User-Agent": APP_USER_AGENT,
+            "Openai-Organization": "github-copilot",
+            "Copilot-Integration-Id": "vscode-chat",
+          };
+          const modelsUrl = `${baseUrl}/models`;
+          let res = await fetch(modelsUrl, {
+            headers,
+            ...(c.req.raw.signal ? { signal: c.req.raw.signal } : {}),
+          });
+          if (
+            !res.ok &&
+            res.status === 404 &&
+            modelsUrl !== LEGACY_COPILOT_MODELS_URL
+          ) {
+            res = await fetch(LEGACY_COPILOT_MODELS_URL, {
+              headers,
+              ...(c.req.raw.signal ? { signal: c.req.raw.signal } : {}),
+            });
+          }
+          if (!res.ok) {
+            const body = await res.text();
+            throw new CopilotUpstreamError(
+              `Failed to fetch models (${res.status})`,
+              res.status,
+              truncateUpstreamBody(body),
+            );
+          }
+
+          const payload = (await res.json()) as { data?: unknown };
+          const list = Array.isArray(payload.data)
+            ? (payload.data as RawCopilotModel[])
+            : [];
+          if (modelsCacheTtlMs > 0) {
+            modelsCache = {
+              key: cacheKey,
+              expiresAt: Date.now() + modelsCacheTtlMs,
+              models: list,
+            };
+          }
+          return list;
+        };
+
+        if (!forceRefresh && modelsInFlight && modelsInFlight.key === cacheKey) {
+          rawModels = await modelsInFlight.promise;
+        } else {
+          const promise = fetchCatalog().finally(() => {
+            if (modelsInFlight?.promise === promise) {
+              modelsInFlight = null;
+            }
+          });
+          modelsInFlight = { key: cacheKey, promise };
+          rawModels = await promise;
+        }
       }
 
-      const payload = (await res.json()) as { data?: unknown };
-      const rawModels = Array.isArray(payload.data)
-        ? (payload.data as RawCopilotModel[])
-        : [];
       const created = Math.floor(Date.now() / 1000);
-      const endpointFilter = c.req.query("endpoint")?.trim();
       const models = rawModels.filter((m) => {
         if (!m || typeof m.id !== "string" || !m.id) return false;
         const lower = m.id.toLowerCase();
@@ -233,6 +485,7 @@ export function registerDshRoutes(
         data: models.map((m) => {
           const contextWindow = m.capabilities?.limits?.max_prompt_tokens;
           const maxOutputTokens = m.capabilities?.limits?.max_output_tokens;
+          const reasoningEfforts = m.capabilities?.supports?.reasoning_effort;
           return {
             id: m.id,
             object: "model",
@@ -248,10 +501,28 @@ export function registerDshRoutes(
             ...(Array.isArray(m.supported_endpoints) && m.supported_endpoints.length > 0
               ? { supported_endpoints: m.supported_endpoints }
               : {}),
+            ...(Array.isArray(reasoningEfforts) && reasoningEfforts.length > 0
+              ? { reasoning_efforts: reasoningEfforts }
+              : {}),
           };
         }),
       });
     } catch (error) {
+      if (error instanceof CopilotUpstreamError) {
+        const formatted = formatUpstreamErrorPayload(
+          error,
+          `Failed to fetch models (${error.status})`,
+        );
+        return c.json(
+          {
+            error: {
+              ...formatted.error,
+              code: formatted.error.code ?? "models_fetch_failed",
+            },
+          },
+          resolveUpstreamStatus(error.status),
+        );
+      }
       const message = error instanceof Error ? error.message : String(error);
       return c.json(
         {
@@ -324,8 +595,41 @@ export function registerDshRoutes(
       );
     }
 
+    if (!rawBody.messages.every((item) => isPlainObject(item))) {
+      return c.json(
+        {
+          error: {
+            type: "invalid_request_error",
+            code: "invalid_messages",
+            param: "messages",
+            message: "Every item in `messages` must be an object",
+          },
+        },
+        400,
+      );
+    }
+
     const isStream = rawBody.stream === true;
-    const requestBody = normalizeChatRequest(rawBody, isStream);
+    let requestBody = normalizeChatRequest(rawBody, isStream);
+
+    // Proactively compress/prune oversized inline images so requests stay
+    // below Copilot's ~6-7 MB upstream HTTP 413 body limit.
+    const proactiveCompressed = compressLargeChatInlineImages(requestBody, {
+      compressor: options?.compressInlineImage,
+    });
+    if (proactiveCompressed) {
+      console.warn(
+        `[DSH Chat Route] Compressed ${proactiveCompressed.compressedCount} inline image(s) (saved ~${Math.round(proactiveCompressed.savedBytes / 1024)} KB) for model=${requestBody.model}`,
+      );
+      requestBody = proactiveCompressed.request;
+    }
+    const proactivePruned = pruneOldChatInlineImages(requestBody);
+    if (proactivePruned) {
+      console.warn(
+        `[DSH Chat Route] Pruned ${proactivePruned.omittedCount} older inline image(s) (~${Math.round(proactivePruned.savedBytes / 1024)} KB) for model=${requestBody.model}`,
+      );
+      requestBody = proactivePruned.request;
+    }
 
     c.set("loggedModel", requestBody.model);
     c.set("loggedStream", isStream);
@@ -347,23 +651,75 @@ export function registerDshRoutes(
       }
     }
 
-    try {
+    const openChatUpstream = async (req: CopilotCompletionRequest) => {
+      const initiator = inferChatInitiator(req.messages as unknown[]);
+      const callOptions = {
+        signal: abortController.signal,
+        headers: { "X-Initiator": initiator },
+      };
+
       if (isStream) {
-        let upstream: Response;
         try {
-          upstream = await client.chatCompletionStream(requestBody, {
-            signal: abortController.signal,
-          });
+          return await client.chatCompletionStream(req, callOptions);
         } catch (error) {
-          if (requestBody.stream_options && isStreamOptionsRejectedError(error)) {
-            const { stream_options: _, ...withoutStreamOptions } = requestBody;
-            upstream = await client.chatCompletionStream(withoutStreamOptions, {
-              signal: abortController.signal,
-            });
-          } else {
-            throw error;
+          if (req.stream_options && isStreamOptionsRejectedError(error)) {
+            const { stream_options: _, ...withoutStreamOptions } = req;
+            return await client.chatCompletionStream(
+              withoutStreamOptions,
+              callOptions,
+            );
+          }
+          throw error;
+        }
+      }
+      return await client.chatCompletion(req, callOptions);
+    };
+
+    const openChatWith413Retry = async () => {
+      try {
+        return await openChatUpstream(requestBody);
+      } catch (error) {
+        if (error instanceof CopilotUpstreamError && error.status === 413) {
+          const forced = compressLargeChatInlineImages(requestBody, {
+            force: true,
+            compressor: options?.compressInlineImage,
+          });
+          if (forced) {
+            console.warn(
+              `[DSH Chat Route] Upstream returned 413 for model=${requestBody.model}; retrying after aggressive compression of ${forced.compressedCount} image(s) (saved ~${Math.round(forced.savedBytes / 1024)} KB)`,
+            );
+            requestBody = forced.request;
+            try {
+              return await openChatUpstream(requestBody);
+            } catch (retryError) {
+              if (
+                !(
+                  retryError instanceof CopilotUpstreamError &&
+                  retryError.status === 413
+                )
+              ) {
+                throw retryError;
+              }
+            }
+          }
+          const stripped = pruneOldChatInlineImages(requestBody, {
+            dropAll: true,
+          });
+          if (stripped) {
+            console.warn(
+              `[DSH Chat Route] Upstream returned 413 for model=${requestBody.model}; retrying after omitting ${stripped.omittedCount} inline image(s)`,
+            );
+            requestBody = stripped.request;
+            return await openChatUpstream(requestBody);
           }
         }
+        throw error;
+      }
+    };
+
+    try {
+      if (isStream) {
+        const upstream = (await openChatWith413Retry()) as Response;
 
         if (!upstream.body) {
           reqSignal?.removeEventListener("abort", onRequestAbort);
@@ -410,10 +766,19 @@ export function registerDshRoutes(
                     completion_tokens?: unknown;
                   };
                 };
-                if (typeof parsed.usage?.prompt_tokens === "number") {
+                // Copilot Gemini emits `usage: { prompt_tokens: 0, completion_tokens: 0 }`
+                // on intermediate chunks and real counts only on the final chunk.
+                // Never overwrite estimates/real counts with placeholder zeros.
+                if (
+                  typeof parsed.usage?.prompt_tokens === "number" &&
+                  parsed.usage.prompt_tokens > 0
+                ) {
                   finalInputTokens = parsed.usage.prompt_tokens;
                 }
-                if (typeof parsed.usage?.completion_tokens === "number") {
+                if (
+                  typeof parsed.usage?.completion_tokens === "number" &&
+                  parsed.usage.completion_tokens > 0
+                ) {
                   finalOutputTokens = parsed.usage.completion_tokens;
                 }
               } catch {
@@ -473,9 +838,9 @@ export function registerDshRoutes(
         });
       }
 
-      const completion = await client.chatCompletion(requestBody, {
-        signal: abortController.signal,
-      });
+      const completion = (await openChatWith413Retry()) as Awaited<
+        ReturnType<CopilotClient["chatCompletion"]>
+      >;
       reqSignal?.removeEventListener("abort", onRequestAbort);
       if (completion.usage) {
         c.set("loggedInputTokens", completion.usage.prompt_tokens);
@@ -485,25 +850,16 @@ export function registerDshRoutes(
     } catch (error) {
       reqSignal?.removeEventListener("abort", onRequestAbort);
       const message = error instanceof Error ? error.message : String(error);
-      c.set("loggedError", message);
       if (error instanceof CopilotUpstreamError) {
+        const formatted = formatUpstreamErrorPayload(error, message);
+        c.set("loggedError", formatted.error.message);
         c.set("loggedUpstreamError", {
           status: error.status,
           body: error.body,
         });
-        return c.json(
-          {
-            error: {
-              type:
-                error.status >= 400 && error.status < 500
-                  ? "invalid_request_error"
-                  : "api_error",
-              message: error.body || message,
-            },
-          },
-          resolveUpstreamStatus(error.status),
-        );
+        return c.json(formatted, resolveUpstreamStatus(error.status));
       }
+      c.set("loggedError", message);
       return c.json(
         {
           error: {
@@ -592,7 +948,26 @@ export function registerDshRoutes(
 
     const isStream = rawBody.stream === true;
     const modelId = rawBody.model;
-    const sanitized = sanitizeDshResponsesBody(rawBody, isStream);
+    let sanitized = sanitizeDshResponsesBody(rawBody, isStream);
+
+    // Proactively compress/prune oversized inline images so requests stay
+    // below Copilot's upstream HTTP 413 payload ceiling.
+    const proactiveCompressed = compressLargeInlineImages(sanitized, {
+      compressor: options?.compressInlineImage,
+    });
+    if (proactiveCompressed) {
+      console.warn(
+        `[DSH Responses Route] Compressed ${proactiveCompressed.compressedCount} inline image(s) (saved ~${Math.round(proactiveCompressed.savedBytes / 1024)} KB) for model=${modelId}`,
+      );
+      sanitized = proactiveCompressed.request;
+    }
+    const proactivePruned = pruneOldInlineImages(sanitized);
+    if (proactivePruned) {
+      console.warn(
+        `[DSH Responses Route] Pruned ${proactivePruned.omittedCount} older inline image(s) (~${Math.round(proactivePruned.savedBytes / 1024)} KB) for model=${modelId}`,
+      );
+      sanitized = proactivePruned.request;
+    }
 
     c.set("loggedModel", modelId);
     c.set("loggedStream", isStream);
@@ -617,30 +992,116 @@ export function registerDshRoutes(
       const baseUrl = (bundle.baseUrl || COPILOT_DEFAULT_API_BASE_URL)
         .trim()
         .replace(/\/+$/, "");
-      const headers = {
-        ...(isStream
-          ? buildCopilotStreamHeaders(bundle.token)
-          : buildCopilotHeaders(bundle.token)),
-        ...(hasResponsesVisionInput(sanitized)
-          ? { "Copilot-Vision-Request": "true" }
-          : {}),
+
+      const sendResponsesOnce = async (
+        bodyToSend: Record<string, unknown>,
+      ): Promise<Response> => {
+        let current = bodyToSend;
+        for (let attempt = 0; ; attempt++) {
+          const headers = {
+            ...(isStream
+              ? buildCopilotStreamHeaders(bundle.token)
+              : buildCopilotHeaders(bundle.token)),
+            "X-Initiator": inferResponsesInitiator(current.input),
+            ...(hasResponsesVisionInput(current)
+              ? { "Copilot-Vision-Request": "true" }
+              : {}),
+          };
+
+          const upstream = await fetch(`${baseUrl}/responses`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(current),
+            signal: abortController.signal,
+          });
+          if (upstream.ok) {
+            return upstream;
+          }
+
+          const bodyText = await upstream.text();
+          const isOwnershipError = isHistoryOwnershipError(
+            upstream.status,
+            bodyText,
+          );
+          if (attempt === 0 && isOwnershipError) {
+            const recovery = prepareHistoryRecovery(current);
+            if (recovery) {
+              console.warn(
+                "[DSH Responses Route] Retrying rejected history once:",
+                `${recovery.removedIds} item IDs and ${recovery.removedReasoning} reasoning items removed; conversation and tool content retained.`,
+              );
+              current = { ...recovery.body, stream: isStream };
+              continue;
+            }
+          }
+          if (
+            upstream.status === 400 &&
+            isOwnershipError &&
+            hasEncryptedCompactionItem(current.input)
+          ) {
+            throw new CopilotUpstreamError(
+              "Copilot Responses API error (400)",
+              400,
+              JSON.stringify({
+                error: {
+                  type: "invalid_request_error",
+                  code: "incompatible_encrypted_compaction",
+                  message:
+                    "This session contains an encrypted compaction item from another upstream that Copilot cannot decrypt. Switch back to the original model to summarize, or start a new chat.",
+                },
+              }),
+            );
+          }
+
+          throw new CopilotUpstreamError(
+            `Copilot Responses API${isStream ? " stream" : ""} error (${upstream.status})`,
+            upstream.status,
+            truncateUpstreamBody(bodyText),
+          );
+        }
       };
 
-      const upstream = await fetch(`${baseUrl}/responses`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(sanitized),
-        signal: abortController.signal,
-      });
+      const sendResponsesWith413Retry = async (): Promise<Response> => {
+        try {
+          return await sendResponsesOnce(sanitized);
+        } catch (error) {
+          if (error instanceof CopilotUpstreamError && error.status === 413) {
+            const forced = compressLargeInlineImages(sanitized, {
+              force: true,
+              compressor: options?.compressInlineImage,
+            });
+            if (forced) {
+              console.warn(
+                `[DSH Responses Route] Upstream returned 413 for model=${modelId}; retrying after aggressive compression of ${forced.compressedCount} image(s)`,
+              );
+              sanitized = forced.request;
+              try {
+                return await sendResponsesOnce(sanitized);
+              } catch (retryError) {
+                if (
+                  !(
+                    retryError instanceof CopilotUpstreamError &&
+                    retryError.status === 413
+                  )
+                ) {
+                  throw retryError;
+                }
+              }
+            }
+            const stripped = pruneOldInlineImages(sanitized, { dropAll: true });
+            if (stripped) {
+              console.warn(
+                `[DSH Responses Route] Upstream returned 413 for model=${modelId}; retrying after omitting ${stripped.omittedCount} inline image(s)`,
+              );
+              sanitized = stripped.request;
+              return await sendResponsesOnce(sanitized);
+            }
+          }
+          throw error;
+        }
+      };
 
-      if (!upstream.ok) {
-        const bodyText = await upstream.text();
-        throw new CopilotUpstreamError(
-          `Copilot Responses API${isStream ? " stream" : ""} error (${upstream.status})`,
-          upstream.status,
-          truncateUpstreamBody(bodyText),
-        );
-      }
+      const upstream = await sendResponsesWith413Retry();
 
       if (isStream) {
         if (!upstream.body) {
@@ -660,7 +1121,9 @@ export function registerDshRoutes(
         const inputEstimate = Math.ceil(JSON.stringify(sanitized).length / 6);
         c.set("loggedInputTokens", inputEstimate);
         const updateRequestLog = c.get("updateRequestLog");
-        const reader = upstream.body.getReader();
+        const reader = upstream.body
+          .pipeThrough(createResponsesItemIdStabilizer())
+          .getReader();
 
         return stream(c, async (s) => {
           c.header("Content-Type", "text/event-stream");
@@ -671,7 +1134,6 @@ export function registerDshRoutes(
             abortController.abort();
           });
 
-          const decoder = new TextDecoder();
           let finalInputTokens: number | undefined;
           let finalOutputTokens: number | undefined;
           let finalStreamError: string | undefined;
@@ -739,17 +1201,13 @@ export function registerDshRoutes(
                 streamDone = true;
                 break;
               }
-              if (value && value.byteLength > 0) {
+              if (value && value.length > 0) {
                 wroteAnyBytes = true;
-                const chunkText = decoder.decode(value, { stream: true });
-                if (chunkText.length > 0) {
-                  recentTail = (recentTail + chunkText).slice(-4);
-                  sseParser.feed(chunkText);
-                }
+                recentTail = (recentTail + value).slice(-4);
+                sseParser.feed(value);
                 await s.write(value);
               }
             }
-            sseParser.feed(decoder.decode());
           } catch (error) {
             if (!abortController.signal.aborted) {
               const safeMsg =
@@ -826,25 +1284,16 @@ export function registerDshRoutes(
     } catch (error) {
       reqSignal?.removeEventListener("abort", onRequestAbort);
       const message = error instanceof Error ? error.message : String(error);
-      c.set("loggedError", message);
       if (error instanceof CopilotUpstreamError) {
+        const formatted = formatUpstreamErrorPayload(error, message);
+        c.set("loggedError", formatted.error.message);
         c.set("loggedUpstreamError", {
           status: error.status,
           body: error.body,
         });
-        return c.json(
-          {
-            error: {
-              type:
-                error.status >= 400 && error.status < 500
-                  ? "invalid_request_error"
-                  : "api_error",
-              message: error.body || message,
-            },
-          },
-          resolveUpstreamStatus(error.status),
-        );
+        return c.json(formatted, resolveUpstreamStatus(error.status));
       }
+      c.set("loggedError", message);
       return c.json(
         {
           error: {

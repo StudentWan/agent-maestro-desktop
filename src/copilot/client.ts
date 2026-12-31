@@ -8,10 +8,11 @@ import { TokenManager } from "./token-manager";
 import { CopilotUpstreamError, truncateUpstreamBody } from "./upstream-error";
 
 function hasVisionContent(request: CopilotCompletionRequest): boolean {
+  if (!Array.isArray(request.messages)) return false;
   for (const msg of request.messages) {
-    if (!Array.isArray(msg.content)) continue;
+    if (!msg || typeof msg !== "object" || !Array.isArray(msg.content)) continue;
     for (const part of msg.content) {
-      if (part && part.type === "image_url") {
+      if (part && typeof part === "object" && part.type === "image_url") {
         return true;
       }
     }
@@ -65,12 +66,13 @@ export class CopilotClient {
    */
   async chatCompletion(
     request: CopilotCompletionRequest,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; headers?: Record<string, string> },
   ): Promise<CopilotCompletionResponse> {
     const { token, url } = await resolveChatTarget(this.tokenManager);
     const headers = {
       ...buildCopilotHeaders(token),
       ...(hasVisionContent(request) ? { "Copilot-Vision-Request": "true" } : {}),
+      ...(options?.headers ?? {}),
     };
 
     const response = await fetch(url, {
@@ -97,12 +99,13 @@ export class CopilotClient {
    */
   async chatCompletionStream(
     request: CopilotCompletionRequest,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; headers?: Record<string, string> },
   ): Promise<Response> {
     const { token, url } = await resolveChatTarget(this.tokenManager);
     const headers = {
       ...buildCopilotStreamHeaders(token),
       ...(hasVisionContent(request) ? { "Copilot-Vision-Request": "true" } : {}),
+      ...(options?.headers ?? {}),
     };
 
     const response = await fetch(url, {
