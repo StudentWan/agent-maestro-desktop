@@ -163,11 +163,6 @@ export default function App() {
         {activeTab === "overview" && (
           <>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <DshGatewayPanel
-                authenticated={authStatus.authenticated}
-                proxyRunning={proxyStatus.running}
-                proxyPort={effectivePort}
-              />
               {agents.map((agent) => (
                 <AgentPanel
                   key={agent.id}
@@ -178,6 +173,11 @@ export default function App() {
                   onCodexConfigChanged={handleCodexConfigChanged}
                 />
               ))}
+              <DshGatewayPanel
+                authenticated={authStatus.authenticated}
+                proxyRunning={proxyStatus.running}
+                proxyPort={effectivePort}
+              />
             </div>
 
             <RequestLog logs={logs} onClear={handleClearLogs} />

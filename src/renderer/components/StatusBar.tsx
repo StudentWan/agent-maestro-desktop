@@ -36,11 +36,11 @@ export default function StatusBar({ proxyPort, proxyRunning, appVersion }: Props
         {proxyRunning ? (
           <>
             <span className="text-slate-500">Routes:</span>
-            <span className="text-indigo-300/90">:{proxyPort}/dsh/v1</span>
-            <span className="text-slate-700">·</span>
             <span className="text-emerald-300/90">:{proxyPort}/codex/v1</span>
             <span className="text-slate-700">·</span>
             <span className="text-amber-300/90">:{proxyPort}/v1</span>
+            <span className="text-slate-700">·</span>
+            <span className="text-indigo-300/90">:{proxyPort}/dsh/v1</span>
           </>
         ) : (
           <span className="text-slate-500">Proxy server stopped</span>

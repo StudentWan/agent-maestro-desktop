@@ -107,9 +107,9 @@ export default function RequestLog({ logs, onClear }: Props) {
 
   const filterPills: Array<{ id: LogFilter; label: string; count: number; tone?: "rose" }> = [
     { id: "all", label: "All", count: counts.all },
-    { id: "dsh", label: "DSH", count: counts.dsh },
     { id: "codex", label: "Codex", count: counts.codex },
     { id: "claude", label: "Claude", count: counts.claude },
+    { id: "dsh", label: "DSH", count: counts.dsh },
     { id: "errors", label: "Errors", count: counts.errors, tone: "rose" },
   ];
 
