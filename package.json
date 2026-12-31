@@ -2,7 +2,7 @@
   "type": "module",
   "name": "agent-maestro-desktop",
   "productName": "Agent Maestro Desktop",
-  "version": "1.0.0",
+  "version": "1.5.1",
   "description": "Desktop proxy routing Claude Code, Codex CLI, and DeepSeek Harness through GitHub Copilot",
   "author": "StudentWan",
   "main": ".vite/build/index.js",
