@@ -46,7 +46,14 @@ import { AutoBridgeOrchestrator } from "../codespace/auto-bridge";
 import type { CodespaceConnection, CodespaceInfo, GhCliStatus } from "../codespace/types";
 import { claudePlugin } from "../agents/claude";
 import { codexPlugin } from "../agents/codex";
-import { dshPlugin } from "../agents/dsh";
+import {
+  dshPlugin,
+  fetchDshCatalogModels,
+  getDshSyncStatus,
+  syncDshLocalConfig,
+  type DshSyncResult,
+  type DshSyncStatus,
+} from "../agents/dsh";
 import {
   type AgentAppConfig,
   type AgentDescriptor,
@@ -964,6 +971,60 @@ export function registerIpcHandlers(): void {
     const manager = getOrCreateCodespaceManager();
     return manager.getConnections();
   });
+
+  // ---- DeepSeek Harness (DSH) read-only inspection & explicit manual sync ----
+  ipcMain.handle("dsh:get-sync-status" satisfies IpcChannels, (): DshSyncStatus => {
+    return getDshSyncStatus();
+  });
+
+  ipcMain.handle(
+    "dsh:sync-config" satisfies IpcChannels,
+    async (
+      _event,
+      options?: { includeLegacy?: boolean },
+    ): Promise<DshSyncResult> => {
+      const port = proxyServer?.getPort() ?? getProxyPort();
+      if (!copilotClient) {
+        const status = getDshSyncStatus();
+        return {
+          ok: false,
+          profile: status.profile,
+          configPath: status.configPath,
+          credentialCreated: false,
+          providersUpdated: [],
+          totalModels: 0,
+          error: "Please sign in with GitHub Copilot before syncing DSH config.",
+        };
+      }
+      try {
+        const models = await fetchDshCatalogModels(copilotClient);
+        const result = syncDshLocalConfig({
+          port,
+          models,
+          includeLegacy: options?.includeLegacy === true,
+        });
+        if (result.ok) {
+          console.info(
+            `[DSH Sync] Synced ${result.totalModels} model(s) across [${result.providersUpdated.join(", ")}] to ${result.configPath}`,
+          );
+        }
+        return result;
+      } catch (error) {
+        const status = getDshSyncStatus();
+        const message = error instanceof Error ? error.message : String(error);
+        console.error("[DSH Sync] Failed:", message);
+        return {
+          ok: false,
+          profile: status.profile,
+          configPath: status.configPath,
+          credentialCreated: false,
+          providersUpdated: [],
+          totalModels: 0,
+          error: message,
+        };
+      }
+    },
+  );
 }
 
 function formatModelPreview(modelIds: string[]): string {

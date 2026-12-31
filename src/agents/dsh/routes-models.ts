@@ -200,6 +200,7 @@ export function registerDshModelsRoute(
           const contextWindow = m.capabilities?.limits?.max_prompt_tokens;
           const maxOutputTokens = m.capabilities?.limits?.max_output_tokens;
           const reasoningEfforts = m.capabilities?.supports?.reasoning_effort;
+          const supportsVision = m.capabilities?.supports?.vision;
           return {
             id: m.id,
             object: "model",
@@ -218,6 +219,12 @@ export function registerDshModelsRoute(
               : {}),
             ...(Array.isArray(reasoningEfforts) && reasoningEfforts.length > 0
               ? { reasoning_efforts: reasoningEfforts }
+              : {}),
+            ...(typeof supportsVision === "boolean"
+              ? { supports_vision: supportsVision }
+              : {}),
+            ...(typeof m.model_picker_enabled === "boolean"
+              ? { picker_enabled: m.model_picker_enabled }
               : {}),
           };
         }),

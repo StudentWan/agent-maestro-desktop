@@ -163,7 +163,7 @@ export default function App() {
         {/* Keep Overview mounted across tab switches so model lists, card
             drawers, and RequestLog filters/pagination never reset. */}
         <div className={activeTab === "overview" ? "space-y-4" : "hidden"}>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
             {agents.map((agent) => (
               <AgentPanel
                 key={agent.id}

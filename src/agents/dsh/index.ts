@@ -8,6 +8,13 @@ import type { Hono } from "hono";
 import type { CopilotClient } from "../../copilot/client";
 import type { ProxyRoutePlugin } from "../types";
 import { registerDshRoutes } from "./routes";
+export {
+  fetchDshCatalogModels,
+  getDshSyncStatus,
+  syncDshLocalConfig,
+  type DshSyncResult,
+  type DshSyncStatus,
+} from "./local-config";
 
 export const dshPlugin: ProxyRoutePlugin = {
   id: "dsh",

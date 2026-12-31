@@ -40,7 +40,10 @@ export type IpcChannels =
   | "codespace:disconnect"
   | "codespace:disconnect-all"
   | "codespace:dismiss"
-  | "codespace:get-connections";
+  | "codespace:get-connections"
+  // ---- DeepSeek Harness (DSH) explicit manual sync ----
+  | "dsh:get-sync-status"
+  | "dsh:sync-config";
 
 export type IpcEvents =
   | "auth:status-changed"

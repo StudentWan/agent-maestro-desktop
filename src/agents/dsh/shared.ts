@@ -11,11 +11,13 @@ export const GEMINI_MODEL_RE = /^(google\/)?gemini-/i;
 export interface RawCopilotModel {
   id: string;
   name?: string;
+  model_picker_enabled?: boolean;
   supported_endpoints?: string[];
   capabilities?: {
     type?: string;
     supports?: {
       reasoning_effort?: string[];
+      vision?: boolean;
     };
     limits?: {
       max_prompt_tokens?: number;
