@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { Context } from "hono";
 import type { CopilotCompletionRequest } from "../../copilot/types";
 import { CopilotUpstreamError } from "../../copilot/upstream-error";
 import { normalizeGeminiToolSchema } from "../../copilot/gemini-tool-schema";
@@ -40,8 +42,6 @@ const STRIPPED_RESPONSES_FIELDS = [
   "include",
   "background",
   "prompt",
-  "prompt_cache_key",
-  "prompt_cache_retention",
   "prompt_cache_options",
   "safety_identifier",
   "service_tier",
@@ -261,6 +261,168 @@ export function formatUpstreamErrorPayload(
   };
 }
 
+const SESSION_FINGERPRINT_SLICE_CHARS = 2_048;
+
+function formatDeterministicUuid(seed: string): string {
+  const hex = createHash("sha256").update(seed).digest("hex");
+  const variantNibble = (0x8 | (parseInt(hex[16], 16) & 0x3)).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variantNibble}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function extractPreviewText(content: unknown, maxChars: number): string {
+  if (typeof content === "string") {
+    return content.slice(0, maxChars);
+  }
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  let remaining = maxChars;
+  for (const part of content) {
+    if (remaining <= 0) break;
+    if (!isPlainObject(part)) continue;
+    const text =
+      typeof part.text === "string"
+        ? part.text
+        : typeof part.content === "string"
+          ? part.content
+          : "";
+    if (text) {
+      const slice = text.slice(0, remaining);
+      parts.push(slice);
+      remaining -= slice.length;
+    }
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Derive a stable, session-sticky `VScode-SessionId` UUID for Copilot upstream
+ * cache/replica affinity without leaking raw session names or prompt text.
+ *
+ * Priority:
+ *  1. Explicit client session identity (`prompt_cache_key`, `session-id`,
+ *     `session_id`, `x-session-affinity`, `x-session-id`, `x-client-request-id`).
+ *  2. Deterministic fingerprint of `(kind, model, leading system prompt, first
+ *     user turn)` which stays invariant across turns of the same conversation.
+ */
+export function resolveDshSessionId(
+  c: Context,
+  rawBody: Record<string, unknown>,
+  kind: "chat" | "responses",
+): string | undefined {
+  const explicitCandidates = [
+    typeof rawBody.prompt_cache_key === "string" ? rawBody.prompt_cache_key : undefined,
+    c.req.header("session-id"),
+    c.req.header("session_id"),
+    c.req.header("x-session-affinity"),
+    c.req.header("x-session-id"),
+    c.req.header("x-client-request-id"),
+  ];
+  for (const candidate of explicitCandidates) {
+    const trimmed = candidate?.trim();
+    if (trimmed) {
+      return formatDeterministicUuid(`dsh:session:${trimmed}`);
+    }
+  }
+
+  const model = typeof rawBody.model === "string" ? rawBody.model.trim() : "";
+  const leadingSystemParts: string[] = [];
+  let firstUserText = "";
+
+  if (kind === "responses") {
+    if (typeof rawBody.instructions === "string" && rawBody.instructions.trim()) {
+      leadingSystemParts.push(
+        rawBody.instructions.slice(0, SESSION_FINGERPRINT_SLICE_CHARS),
+      );
+    }
+    if (typeof rawBody.input === "string") {
+      firstUserText = rawBody.input.slice(0, SESSION_FINGERPRINT_SLICE_CHARS);
+    } else if (Array.isArray(rawBody.input)) {
+      let seenNonSystem = false;
+      for (const item of rawBody.input) {
+        if (!isPlainObject(item)) continue;
+        const role = typeof item.role === "string" ? item.role : "";
+        if (!seenNonSystem && (role === "system" || role === "developer")) {
+          const txt = extractPreviewText(item.content, SESSION_FINGERPRINT_SLICE_CHARS);
+          if (txt) leadingSystemParts.push(txt);
+          continue;
+        }
+        seenNonSystem = true;
+        if (role === "user" && !firstUserText) {
+          firstUserText = extractPreviewText(
+            item.content,
+            SESSION_FINGERPRINT_SLICE_CHARS,
+          );
+          if (firstUserText) break;
+        }
+      }
+    }
+  } else if (Array.isArray(rawBody.messages)) {
+    let seenNonSystem = false;
+    for (const msg of rawBody.messages) {
+      if (!isPlainObject(msg)) continue;
+      const role = typeof msg.role === "string" ? msg.role : "";
+      if (!seenNonSystem && (role === "system" || role === "developer")) {
+        const txt = extractPreviewText(msg.content, SESSION_FINGERPRINT_SLICE_CHARS);
+        if (txt) leadingSystemParts.push(txt);
+        continue;
+      }
+      seenNonSystem = true;
+      if (role === "user" && !firstUserText) {
+        firstUserText = extractPreviewText(
+          msg.content,
+          SESSION_FINGERPRINT_SLICE_CHARS,
+        );
+        if (firstUserText) break;
+      }
+    }
+  }
+
+  const leadingSystem = leadingSystemParts
+    .join("\n")
+    .slice(0, SESSION_FINGERPRINT_SLICE_CHARS);
+  if (!firstUserText && leadingSystem.length < 64) {
+    return undefined;
+  }
+  return formatDeterministicUuid(
+    `dsh:conv:${kind}:${model}:${leadingSystem}\0${firstUserText}`,
+  );
+}
+
+/**
+ * Preserve Gemini prompt cache on `/dsh/v1/chat/completions`: Copilot's Gemini
+ * backend hoists ALL `role: "system"` / `"developer"` messages into top-level
+ * `systemInstruction`. Any mid-conversation system/developer turn after the
+ * conversation has started mutates `systemInstruction` and invalidates the
+ * entire conversation history cache (measured 78% → 0%). Keep leading
+ * system/developer messages untouched and demote mid-conversation ones to `user`.
+ */
+function demoteMidConvoSystemMessagesForGemini(
+  model: string,
+  messages: unknown,
+): unknown {
+  if (!GEMINI_MODEL_RE.test(model) || !Array.isArray(messages)) {
+    return messages;
+  }
+  let conversationStarted = false;
+  let changed = false;
+  const normalized = messages.map((msg) => {
+    if (!isPlainObject(msg)) return msg;
+    const role = typeof msg.role === "string" ? msg.role : "";
+    if (role === "system" || role === "developer") {
+      if (!conversationStarted) {
+        return msg;
+      }
+      changed = true;
+      return { ...msg, role: "user" };
+    }
+    if (role.length > 0) {
+      conversationStarted = true;
+    }
+    return msg;
+  });
+  return changed ? normalized : messages;
+}
+
 function normalizeGeminiChatTools(model: string, tools: unknown): unknown {
   if (!GEMINI_MODEL_RE.test(model) || !Array.isArray(tools)) {
     return tools;
@@ -320,6 +482,13 @@ export function normalizeChatRequest(
       req.model,
       req.tools,
     ) as CopilotCompletionRequest["tools"];
+  }
+
+  if (Array.isArray(req.messages)) {
+    req.messages = demoteMidConvoSystemMessagesForGemini(
+      req.model,
+      req.messages,
+    ) as CopilotCompletionRequest["messages"];
   }
 
   return req;

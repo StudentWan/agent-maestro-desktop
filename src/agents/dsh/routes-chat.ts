@@ -15,6 +15,7 @@ import {
   isPlainObject,
   isStreamOptionsRejectedError,
   normalizeChatRequest,
+  resolveDshSessionId,
   resolveUpstreamStatus,
   type DshRoutesOptions,
 } from "./shared";
@@ -150,11 +151,16 @@ export function registerDshChatRoute(
       }
     }
 
+    const sessionId = resolveDshSessionId(c, rawBody, "chat");
+
     const openChatUpstream = async (req: CopilotCompletionRequest) => {
       const initiator = inferChatInitiator(req.messages as unknown[]);
       const callOptions = {
         signal: abortController.signal,
-        headers: { "X-Initiator": initiator },
+        headers: {
+          "X-Initiator": initiator,
+          ...(sessionId ? { "VScode-SessionId": sessionId } : {}),
+        },
       };
 
       if (isStream) {

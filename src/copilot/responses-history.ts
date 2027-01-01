@@ -222,35 +222,28 @@ function compressInlineImagesInList(
   const force = options?.force === true;
   const compress = options?.compressor ?? compressInlineImageDataUrl;
 
-  const { refs, totalImageBytes } = collectInlineImageRefs(items, fields);
+  const { refs } = collectInlineImageRefs(items, fields);
   if (refs.length === 0) return null;
 
-  const hasSingleLargeImage = refs.some((r) => r.size > thresholdBytes);
-  const requestMayExceedBudget = totalImageBytes > maxRequestBytes / 2;
-  if (!force && !hasSingleLargeImage && !requestMayExceedBudget) {
+  // Proactive (non-force) compression MUST be strictly per-image and
+  // independent of `refs.length` / `totalImageBytes`: shrinking an earlier
+  // image's target budget as new images arrive in later turns re-encodes
+  // historical images into different bytes and invalidates the upstream
+  // prompt cache from that image onward. Only an explicit 413 retry
+  // (`force: true`) tightens the per-image budget across all images.
+  if (!force && !refs.some((r) => r.size > thresholdBytes)) {
     return null;
   }
 
   const perImageBudget = force
     ? Math.max(250_000, Math.min(targetMaxBytes, Math.floor(maxRequestBytes / Math.max(refs.length, 1) / 2)))
-    : Math.max(
-        350_000,
-        Math.min(
-          targetMaxBytes,
-          refs.length > 1
-            ? Math.floor((maxRequestBytes * 0.75) / refs.length)
-            : targetMaxBytes,
-        ),
-      );
+    : targetMaxBytes;
 
   const replacements = new Map<string, string>();
   let savedBytes = 0;
 
   for (const ref of refs) {
-    if (!force && ref.size <= thresholdBytes && !requestMayExceedBudget) {
-      continue;
-    }
-    if (!force && ref.size <= perImageBudget && ref.size <= thresholdBytes) {
+    if (!force && ref.size <= thresholdBytes) {
       continue;
     }
     const target = Math.min(perImageBudget, Math.max(100_000, ref.size - 1));

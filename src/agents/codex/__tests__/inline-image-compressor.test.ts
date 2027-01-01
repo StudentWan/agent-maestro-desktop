@@ -81,4 +81,53 @@ describe("inline-image-compressor", () => {
     const outContent = (res!.request.input[0] as { content: Array<{ image_url?: string }> }).content;
     expect(outContent[1].image_url).toBe(compactJpg);
   });
+
+  it("keeps proactive compression strictly per-image so adding later screenshots never re-encodes cached earlier images", () => {
+    const medPng = (ch: string) => `data:image/png;base64,${ch.repeat(700_000)}`;
+    const bigPng = `data:image/png;base64,${"Z".repeat(1_500_000)}`;
+    const targets: number[] = [];
+    const compressor = vi.fn((_url: string, target: number) => {
+      targets.push(target);
+      return `data:image/jpeg;base64,${"J".repeat(400_000)}`;
+    });
+
+    // 5 medium images (total 3.5 MB > half of 4.5 MB): none exceeds 1 MB threshold,
+    // so proactive pass must NOT touch earlier cached images.
+    const fiveMedium = {
+      model: "gemini-4-neon",
+      input: ["A", "B", "C", "D", "E"].map((ch) => ({
+        role: "user",
+        content: [{ type: "input_image", image_url: medPng(ch) }],
+      })),
+    };
+    expect(compressLargeInlineImages(fiveMedium, { compressor })).toBeNull();
+    expect(compressor).not.toHaveBeenCalled();
+
+    // Turn 1 with 1 big image vs Turn 5 with 1 big + 4 medium images:
+    // the big image must receive the EXACT same target budget so its bytes stay cache-identical.
+    const turn1 = {
+      model: "gpt-6.2-sol",
+      input: [{ role: "user", content: [{ type: "input_image", image_url: bigPng }] }],
+    };
+    const turn5 = {
+      model: "gpt-6.2-sol",
+      input: [
+        { role: "user", content: [{ type: "input_image", image_url: bigPng }] },
+        ...["A", "B", "C", "D"].map((ch) => ({
+          role: "user",
+          content: [{ type: "input_image", image_url: medPng(ch) }],
+        })),
+      ],
+    };
+    const r1 = compressLargeInlineImages(turn1, { compressor });
+    const r5 = compressLargeInlineImages(turn5, { compressor });
+    expect(r1?.compressedCount).toBe(1);
+    expect(r5?.compressedCount).toBe(1);
+    expect(targets).toHaveLength(2);
+    expect(targets[0]).toBe(targets[1]);
+
+    // Explicit 413 retry (`force: true`) still tightens budget across all images.
+    const forced = compressLargeInlineImages(fiveMedium, { force: true, compressor });
+    expect(forced?.compressedCount).toBe(5);
+  });
 });
