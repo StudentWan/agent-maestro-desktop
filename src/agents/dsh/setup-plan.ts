@@ -2,7 +2,10 @@ export const DSH_RESPONSE_PROVIDER_KEY = "agent-maestro-response";
 export const DSH_CHAT_PROVIDER_KEY = "agent-maestro-completions";
 export const DSH_API_KEY_ENV = "AGENT_MAESTRO_RESPONSE_API_KEY";
 export const DSH_PLACEHOLDER_API_KEY = "agent-maestro-local";
-export const DSH_SAFE_MAX_REQUEST_IMAGE_BYTES = 5_242_880; // 5 MiB
+// Keep DSH's cumulative base64 image budget below Agent Maestro's 4.5 MB
+// image-pruning threshold (~600 KB headroom for text/tool JSON) so DSH's own
+// deterministic image offloading runs first without proxy-side per-turn pruning.
+export const DSH_SAFE_MAX_REQUEST_IMAGE_BYTES = 3_932_160; // 3.75 MiB
 
 export interface DshCatalogModel {
   id: string;
@@ -34,6 +37,9 @@ export interface DshProviderConfigEntry {
   defaultMaxTokens: number;
   maxRequestImageBytes: number;
   reasoning?: string;
+  compat?: {
+    promptCacheKeyMode?: "auto" | "enabled" | "disabled";
+  };
   models: DshProviderModelEntry[];
 }
 
@@ -180,6 +186,14 @@ function renderDshYamlSnippet(providers: readonly DshProviderConfigEntry[]): str
     if (p.reasoning) {
       lines.push(`        reasoning: ${p.reasoning}`);
     }
+    if (p.compat && Object.keys(p.compat).length > 0) {
+      lines.push("        compat:");
+      for (const [ck, cv] of Object.entries(p.compat)) {
+        if (cv !== undefined) {
+          lines.push(`          ${ck}: ${yamlScalar(String(cv))}`);
+        }
+      }
+    }
     lines.push("        models:");
     for (const m of p.models) {
       lines.push(`          - id: ${yamlScalar(m.id)}`);
@@ -278,6 +292,10 @@ export function buildDshSetupPlan(
       defaultMaxTokens: maxOut,
       maxRequestImageBytes: DSH_SAFE_MAX_REQUEST_IMAGE_BYTES,
       ...(hasMedium ? { reasoning: "medium" } : {}),
+      // Enable prompt_cache_key on custom localhost Chat Completions routes
+      // (pi-ai's `auto` only sends it for api.openai.com), giving Agent Maestro
+      // a stable per-session key for sticky upstream cache routing.
+      compat: { promptCacheKeyMode: "enabled" },
       models: chatModels,
     });
   }

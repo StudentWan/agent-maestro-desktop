@@ -322,6 +322,7 @@ describe("DeepSeek Harness gateway plugin (/dsh/v1/*)", () => {
         stream: true,
         store: false,
         prompt_cache_key: "dsh-sess-1",
+        prompt_cache_retention: "24h",
         input: [
           {
             role: "user",
@@ -343,7 +344,11 @@ describe("DeepSeek Harness gateway plugin (/dsh/v1/*)", () => {
     expect(init.signal).toBeInstanceOf(AbortSignal);
     const sentBody = JSON.parse(init.body);
     expect(sentBody).not.toHaveProperty("store");
-    expect(sentBody).not.toHaveProperty("prompt_cache_key");
+    expect(sentBody.prompt_cache_key).toBe("dsh-sess-1");
+    expect(sentBody.prompt_cache_retention).toBe("24h");
+    expect(init.headers["VScode-SessionId"]).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
     const latest = logged[logged.length - 1];
     expect(latest?.path).toBe("/dsh/v1/responses");
     expect(latest?.inputTokens).toBe(51);
@@ -850,5 +855,150 @@ describe("DeepSeek Harness gateway plugin (/dsh/v1/*)", () => {
       cachedTokens: 5063,
       reasoningTokens: 22,
     });
+  });
+
+  it("demotes mid-conversation system/developer messages to user for Gemini on /dsh/v1/chat/completions while preserving leading system prompts and non-Gemini roles", async () => {
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "c_mid",
+      object: "chat.completion",
+      created: 1,
+      model: "gemini-4-neon",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    });
+
+    const app = new Hono();
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletion }));
+
+    const messages = [
+      { role: "system", content: "Base system prompt" },
+      { role: "user", content: "Hello" },
+      { role: "assistant", content: "Hi" },
+      { role: "system", content: "<system-reminder>Time: 12:30</system-reminder>" },
+      { role: "developer", content: "<system-reminder>Skill loaded</system-reminder>" },
+      { role: "user", content: "Continue" },
+    ];
+
+    const resGem = await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages }),
+    });
+    expect(resGem.status).toBe(200);
+    const sentGem = chatCompletion.mock.calls[0]?.[0];
+    expect(sentGem.messages.map((m: { role: string }) => m.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user",
+      "user",
+      "user",
+    ]);
+    expect(sentGem.messages[3].content).toBe("<system-reminder>Time: 12:30</system-reminder>");
+    expect(sentGem.messages[4].content).toBe("<system-reminder>Skill loaded</system-reminder>");
+
+    // Non-Gemini models keep mid-conversation system/developer messages untouched
+    const resOther = await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4o", stream: false, messages }),
+    });
+    expect(resOther.status).toBe(200);
+    const sentOther = chatCompletion.mock.calls[1]?.[0];
+    expect(sentOther.messages.map((m: { role: string }) => m.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "system",
+      "developer",
+      "user",
+    ]);
+  });
+
+  it("sends deterministic session-sticky VScode-SessionId across turns on both /dsh/v1/responses and /dsh/v1/chat/completions", async () => {
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "c_sess",
+      object: "chat.completion",
+      created: 1,
+      model: "gemini-4-neon",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    });
+    mockFetch
+      .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ id: "r1", output: [] }) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ id: "r2", output: [] }) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ id: "r3", output: [] }) });
+
+    const app = new Hono();
+    dshPlugin.registerRoutes(app, () => makeClient({ chatCompletion }));
+
+    // /dsh/v1/responses: same session-id / prompt_cache_key -> identical sticky UUID; different key -> distinct UUID
+    await app.request("/dsh/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "session-id": "sess-alpha" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", stream: false, prompt_cache_key: "sess-alpha", input: "Turn 1" }),
+    });
+    await app.request("/dsh/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "session-id": "sess-alpha" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", stream: false, input: "Turn 2" }),
+    });
+    await app.request("/dsh/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "session-id": "sess-beta" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", stream: false, prompt_cache_key: "sess-beta", input: "Other session" }),
+    });
+
+    const respSid1 = mockFetch.mock.calls[0]?.[1]?.headers?.["VScode-SessionId"];
+    const respSid2 = mockFetch.mock.calls[1]?.[1]?.headers?.["VScode-SessionId"];
+    const respSid3 = mockFetch.mock.calls[2]?.[1]?.headers?.["VScode-SessionId"];
+    expect(respSid1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(respSid1).toBe(respSid2);
+    expect(respSid1).not.toBe(respSid3);
+
+    // /dsh/v1/chat/completions: fallback conversation fingerprint stays stable across turns without explicit key
+    await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        messages: [
+          { role: "system", content: "You are DSH." },
+          { role: "user", content: "Fix bug #123" },
+        ],
+      }),
+    });
+    await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        messages: [
+          { role: "system", content: "You are DSH." },
+          { role: "user", content: "Fix bug #123" },
+          { role: "assistant", content: "Looking into it." },
+          { role: "user", content: "Run tests now." },
+        ],
+      }),
+    });
+    await app.request("/dsh/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        messages: [
+          { role: "system", content: "You are DSH." },
+          { role: "user", content: "Completely different task #999" },
+        ],
+      }),
+    });
+
+    const chatSid1 = chatCompletion.mock.calls[0]?.[1]?.headers?.["VScode-SessionId"];
+    const chatSid2 = chatCompletion.mock.calls[1]?.[1]?.headers?.["VScode-SessionId"];
+    const chatSid3 = chatCompletion.mock.calls[2]?.[1]?.headers?.["VScode-SessionId"];
+    expect(chatSid1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(chatSid1).toBe(chatSid2);
+    expect(chatSid1).not.toBe(chatSid3);
   });
 });

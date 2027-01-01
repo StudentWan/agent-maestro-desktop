@@ -132,15 +132,34 @@ describe("DSH dynamic setup plan & local config sync", () => {
     expect(chat?.api).toBe("openai-completions");
     expect(chat?.models.map((m) => m.id)).toEqual(["gemini-4-neon", "text-only-chat"]);
     expect(chat?.models[1]?.input).toEqual(["text"]);
+    expect(chat?.compat).toEqual({ promptCacheKeyMode: "enabled" });
+    expect(resp?.maxRequestImageBytes).toBe(3_932_160);
+    expect(chat?.maxRequestImageBytes).toBe(3_932_160);
 
     // Verify generated YAML parses cleanly and matches structure
     const parsed = YAML.parse(plan.yamlSnippet) as Array<{
       id: string;
-      config: { providers: Record<string, { api: string; models: Array<{ id: string }> }> };
+      config: {
+        providers: Record<
+          string,
+          {
+            api: string;
+            maxRequestImageBytes: number;
+            compat?: { promptCacheKeyMode?: string };
+            models: Array<{ id: string }>;
+          }
+        >;
+      };
     }>;
     expect(parsed[0].id).toBe("llm-pi-ai");
     expect(parsed[0].config.providers[DSH_RESPONSE_PROVIDER_KEY].api).toBe("openai-responses");
     expect(parsed[0].config.providers[DSH_CHAT_PROVIDER_KEY].api).toBe("openai-completions");
+    expect(
+      parsed[0].config.providers[DSH_CHAT_PROVIDER_KEY].compat?.promptCacheKeyMode,
+    ).toBe("enabled");
+    expect(
+      parsed[0].config.providers[DSH_CHAT_PROVIDER_KEY].maxRequestImageBytes,
+    ).toBe(3_932_160);
 
     // Opting into includeLegacy brings back dated snapshot models
     const withLegacy = buildDshSetupPlan(23337, SAMPLE_MODELS, { includeLegacy: true });

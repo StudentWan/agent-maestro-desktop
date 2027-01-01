@@ -25,6 +25,7 @@ import {
   hasResponsesVisionInput,
   inferResponsesInitiator,
   isPlainObject,
+  resolveDshSessionId,
   resolveUpstreamStatus,
   sanitizeDshResponsesBody,
   type DshRoutesOptions,
@@ -164,6 +165,8 @@ export function registerDshResponsesRoute(
       }
     }
 
+    const sessionId = resolveDshSessionId(c, rawBody, "responses");
+
     try {
       const bundle = await client.getTokenManager().getTokenBundle();
       const baseUrl = (bundle.baseUrl || COPILOT_DEFAULT_API_BASE_URL)
@@ -180,6 +183,7 @@ export function registerDshResponsesRoute(
               ? buildCopilotStreamHeaders(bundle.token)
               : buildCopilotHeaders(bundle.token)),
             "X-Initiator": inferResponsesInitiator(current.input),
+            ...(sessionId ? { "VScode-SessionId": sessionId } : {}),
             ...(hasResponsesVisionInput(current)
               ? { "Copilot-Vision-Request": "true" }
               : {}),
