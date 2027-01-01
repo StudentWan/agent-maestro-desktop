@@ -683,4 +683,53 @@ model_provider = "aoai-1"
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("upgrades stale supports_reasoning_summaries=false from a previous managed catalog while honoring custom seeds", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "codex-upgrade-summary-test-"));
+    try {
+      const catalogPath = path.join(tmpDir, "agent-maestro-models.json");
+      const configPath = path.join(tmpDir, "config.toml");
+      writeFileSync(
+        catalogPath,
+        JSON.stringify({
+          models: [
+            {
+              slug: "gpt-6.2-sol",
+              visibility: "list",
+              base_instructions: "KEEP_PREV_MANAGED",
+              supports_reasoning_summaries: false,
+            },
+          ],
+        }),
+      );
+      writeFileSync(
+        configPath,
+        __testing.stringifyCodexConfig({ model_catalog_json: catalogPath }),
+      );
+
+      await syncCodexModelCatalog(
+        [
+          {
+            id: "gpt-6.2-sol",
+            name: "GPT-6.2 Sol",
+            contextWindow: 1050000,
+            reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+          },
+        ],
+        { configPath, catalogPath },
+      );
+
+      const upgraded = JSON.parse(readFileSync(catalogPath, "utf-8")) as {
+        models: Array<{
+          slug: string;
+          base_instructions: string;
+          supports_reasoning_summaries: boolean;
+        }>;
+      };
+      expect(upgraded.models[0].base_instructions).toBe("KEEP_PREV_MANAGED");
+      expect(upgraded.models[0].supports_reasoning_summaries).toBe(true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

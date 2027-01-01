@@ -560,7 +560,12 @@ export async function syncCodexModelCatalog(
   }
   for (const [k, v] of await readCatalogSeed(catalogPath)) {
     if (!seed.has(k)) {
-      seed.set(k, v);
+      // Older Agent Maestro builds wrote supports_reasoning_summaries: false
+      // into our own managed catalog by default. Drop that stale managed flag
+      // so upgrading users pick up the new default, while still honoring any
+      // explicit setting from an external custom model_catalog_json above.
+      const { supports_reasoning_summaries: _staleManagedSummary, ...rest } = v;
+      seed.set(k, rest);
     }
   }
 
