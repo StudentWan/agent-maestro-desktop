@@ -10,6 +10,8 @@ import { truncateUpstreamBody } from "../../copilot/upstream-error";
 import type { AgentModelInfo } from "../types";
 
 const LEGACY_COPILOT_MODELS_URL = "https://api.githubcopilot.com/models";
+const DEFAULT_CODEX_MODELS_CACHE_TTL_MS = 30_000;
+const CODEX_MODELS_FETCH_TIMEOUT_MS = 20_000;
 
 export interface CopilotModelEntry {
   id: string;
@@ -44,6 +46,47 @@ const modelEndpointsCache = new Map<string, string[]>();
 const modelReasoningEffortsCache = new Map<string, string[]>();
 const chatCompletionsOnlyOverrides = new Set<string>();
 
+let rawModelsCache: {
+  key: string;
+  expiresAt: number;
+  models: CopilotModelEntry[];
+} | null = null;
+let rawModelsInFlight: {
+  key: string;
+  promise: Promise<CopilotModelEntry[]>;
+} | null = null;
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException("The operation was aborted.", "AbortError"),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new DOMException("The operation was aborted.", "AbortError"),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Fetch available models from the Copilot API and filter for those that
  * Codex CLI can drive.
@@ -63,6 +106,12 @@ const chatCompletionsOnlyOverrides = new Set<string>();
  */
 export interface FetchCodexModelsOptions {
   includeLegacy?: boolean;
+  /** Bypass the short raw-catalog cache and re-fetch from Copilot. */
+  forceRefresh?: boolean;
+  /** Optional caller abort signal (does not abort a shared in-flight fetch). */
+  signal?: AbortSignal;
+  /** Cache TTL in ms (defaults to 30s; 0 disables caching). */
+  cacheTtlMs?: number;
 }
 
 export async function fetchAvailableCodexModels(
@@ -70,38 +119,101 @@ export async function fetchAvailableCodexModels(
   options?: FetchCodexModelsOptions,
 ): Promise<AgentModelInfo[]> {
   const includeLegacy = options?.includeLegacy === true;
+  const forceRefresh = options?.forceRefresh === true;
+  const cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_CODEX_MODELS_CACHE_TTL_MS;
   const tokenBundle = await resolveTokenBundle(tokenManager);
   const modelsUrl = resolveCopilotModelsUrl(tokenBundle.baseUrl);
+  const cacheKey = `${modelsUrl}\0${tokenBundle.token}`;
+  const now = Date.now();
 
-  console.info(`[Codex Models] Fetching model catalog: ${modelsUrl}`);
-  let response = await fetch(modelsUrl, {
-    headers: buildHeaders(tokenBundle.token),
-  });
-  console.info(`[Codex Models] ${modelsUrl} responded with HTTP ${response.status}`);
+  let allModels: CopilotModelEntry[];
+  if (
+    !forceRefresh &&
+    cacheTtlMs > 0 &&
+    rawModelsCache &&
+    rawModelsCache.key === cacheKey &&
+    rawModelsCache.expiresAt > now
+  ) {
+    allModels = rawModelsCache.models;
+  } else {
+    const fetchCatalog = async (): Promise<CopilotModelEntry[]> => {
+      const timeoutController = new AbortController();
+      const timer = setTimeout(
+        () => timeoutController.abort(),
+        CODEX_MODELS_FETCH_TIMEOUT_MS,
+      );
+      try {
+        console.info(`[Codex Models] Fetching model catalog: ${modelsUrl}`);
+        let response = await fetch(modelsUrl, {
+          headers: buildHeaders(tokenBundle.token),
+          signal: timeoutController.signal,
+        });
+        console.info(`[Codex Models] ${modelsUrl} responded with HTTP ${response.status}`);
 
-  if (!response.ok && modelsUrl !== LEGACY_COPILOT_MODELS_URL && response.status === 404) {
-    console.warn(
-      `[Codex Models] ${modelsUrl} returned 404; retrying legacy endpoint ${LEGACY_COPILOT_MODELS_URL}`,
-    );
-    response = await fetch(LEGACY_COPILOT_MODELS_URL, {
-      headers: buildHeaders(tokenBundle.token),
-    });
-    console.info(`[Codex Models] ${LEGACY_COPILOT_MODELS_URL} responded with HTTP ${response.status}`);
+        if (
+          !response.ok &&
+          modelsUrl !== LEGACY_COPILOT_MODELS_URL &&
+          response.status === 404
+        ) {
+          console.warn(
+            `[Codex Models] ${modelsUrl} returned 404; retrying legacy endpoint ${LEGACY_COPILOT_MODELS_URL}`,
+          );
+          response = await fetch(LEGACY_COPILOT_MODELS_URL, {
+            headers: buildHeaders(tokenBundle.token),
+            signal: timeoutController.signal,
+          });
+          console.info(
+            `[Codex Models] ${LEGACY_COPILOT_MODELS_URL} responded with HTTP ${response.status}`,
+          );
+        }
+
+        if (!response.ok) {
+          const body = await response.text();
+          console.error(
+            `[Codex Models] Failed to fetch model catalog (${response.status}):`,
+            body,
+          );
+          throw new Error(`Failed to fetch models (${response.status}): ${body}`);
+        }
+
+        const text = await response.text();
+        const parsed = parseCopilotModelsResponse(text);
+        console.info(
+          `[Codex Models] Received ${parsed.length} raw Copilot model(s)` +
+            formatModelPreview(parsed.map((m) => m.id)),
+        );
+        if (cacheTtlMs > 0) {
+          rawModelsCache = {
+            key: cacheKey,
+            expiresAt: Date.now() + cacheTtlMs,
+            models: parsed,
+          };
+        }
+        return parsed;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    let sharedPromise: Promise<CopilotModelEntry[]>;
+    if (
+      !forceRefresh &&
+      rawModelsInFlight &&
+      rawModelsInFlight.key === cacheKey
+    ) {
+      sharedPromise = rawModelsInFlight.promise;
+    } else {
+      const promise = fetchCatalog().finally(() => {
+        if (rawModelsInFlight?.promise === promise) {
+          rawModelsInFlight = null;
+        }
+      });
+      rawModelsInFlight = { key: cacheKey, promise };
+      sharedPromise = promise;
+    }
+
+    allModels = await awaitWithSignal(sharedPromise, options?.signal);
   }
-
-  if (!response.ok) {
-    const body = await response.text();
-    console.error(`[Codex Models] Failed to fetch model catalog (${response.status}):`, body);
-    throw new Error(`Failed to fetch models (${response.status}): ${body}`);
-  }
-
-  const text = await response.text();
-  const allModels = parseCopilotModelsResponse(text);
-
-  console.info(
-    `[Codex Models] Received ${allModels.length} raw Copilot model(s)` +
-      formatModelPreview(allModels.map((m) => m.id)),
-  );
 
   const codexModels = allModels
     .filter((m) => isSupportedCodexModel(m, { includeLegacy }))
@@ -317,6 +429,8 @@ export function resetCodexModelRoutingCache(): void {
   modelEndpointsCache.clear();
   modelReasoningEffortsCache.clear();
   chatCompletionsOnlyOverrides.clear();
+  rawModelsCache = null;
+  rawModelsInFlight = null;
 }
 
 function parseCopilotModelsResponse(text: string): CopilotModelEntry[] {

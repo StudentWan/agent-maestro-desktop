@@ -697,4 +697,54 @@ describe("createResponsesStreamTransformer", () => {
       arguments: "{\"k\":1}",
     });
   });
+
+  it("captures top-level Copilot usage.reasoning_tokens (Gemini format) into output_tokens_details", async () => {
+    const sse = buildCopilotSSE([
+      { choices: [{ index: 0, delta: { reasoning_text: "thinking" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "42" }, finish_reason: null }] },
+      {
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: {
+          prompt_tokens: 64,
+          completion_tokens: 311,
+          total_tokens: 375,
+          reasoning_tokens: 309,
+          prompt_tokens_details: { cached_tokens: 32 },
+        },
+      },
+    ]);
+
+    const events = await runTransformer(sse);
+    const completed = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.completed" }> =>
+        e.type === "response.completed",
+    );
+    expect(completed?.response.usage).toMatchObject({
+      input_tokens: 64,
+      output_tokens: 311,
+      input_tokens_details: { cached_tokens: 32 },
+      output_tokens_details: { reasoning_tokens: 309 },
+    });
+  });
+
+  it("emits response.incomplete instead of response.failed when finish_reason is length during reasoning", async () => {
+    const sse = buildCopilotSSE([
+      { choices: [{ index: 0, delta: { reasoning_text: "deep thought truncated" }, finish_reason: null }] },
+      {
+        choices: [{ index: 0, delta: {}, finish_reason: "length" }],
+        usage: { prompt_tokens: 50, completion_tokens: 16, total_tokens: 66, reasoning_tokens: 16 },
+      },
+    ]);
+
+    const events = await runTransformer(sse, true);
+    const incomplete = events.find(
+      (e): e is Extract<ResponsesStreamEvent, { type: "response.incomplete" }> =>
+        e.type === "response.incomplete",
+    );
+    expect(incomplete).toBeDefined();
+    expect(incomplete?.response.status).toBe("incomplete");
+    expect(incomplete?.response.incomplete_details).toEqual({ reason: "max_output_tokens" });
+    expect(incomplete?.response.usage?.output_tokens_details?.reasoning_tokens).toBe(16);
+    expect(events.some((e) => e.type === "response.failed")).toBe(false);
+  });
 });

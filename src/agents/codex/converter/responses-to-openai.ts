@@ -85,8 +85,9 @@ export function convertResponsesToOpenAIWithMapping(
     messages.push({ role: "system", content: request.instructions });
   }
 
+  const isGemini = /^(google\/)?gemini-/i.test(request.model);
   const items = normalizeInput(request.input);
-  appendInputItems(messages, items, toolNameMapping);
+  appendInputItems(messages, items, toolNameMapping, { isGemini });
 
   // If after flattening we somehow ended up with zero messages, emit a
   // placeholder user turn rather than 400'ing — matches Claude's converter
@@ -150,7 +151,7 @@ function normalizeInput(input: ResponsesRequest["input"]): ResponsesInputItem[] 
       } satisfies ResponsesMessageInput,
     ];
   }
-  return input;
+  return Array.isArray(input) ? input : [];
 }
 
 type ToolCallInputItem =
@@ -178,7 +179,9 @@ function appendInputItems(
   messages: CopilotMessage[],
   items: ResponsesInputItem[],
   toolNameMapping: ToolNameMapping,
+  options?: { isGemini?: boolean },
 ): void {
+  const isGemini = options?.isGemini === true;
   const outputIndicesByCallId = new Map<string, number[]>();
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx];
@@ -344,8 +347,24 @@ function appendInputItems(
       // System / developer roles in Responses both map to the OpenAI
       // "system" role since Copilot's ChatCompletions doesn't model
       // "developer" separately.
+      //
+      // Gemini cache-preservation: Copilot's Gemini backend hoists ALL
+      // `role: "system"` messages into the top-level `systemInstruction`
+      // prefix. When Codex appends mid-conversation `role: "developer"`
+      // runtime updates (e.g. `<command_sessions>running ...</command_sessions>`)
+      // after the conversation has already started, mapping them to
+      // `role: "system"` mutates `systemInstruction` and invalidates the
+      // entire Gemini prompt cache (dropping hit rate from ~99% to ~11%).
+      // Keep leading system/developer messages as `system`, and demote
+      // mid-conversation developer/system turns on Gemini to `user` so the
+      // prefix stays immutable while preserving the runtime context in order.
+      const hasConversationStarted = messages.some((m) => m.role !== "system");
       const mappedRole: CopilotMessage["role"] =
-        role === "developer" ? "system" : role;
+        role === "developer" || role === "system"
+          ? isGemini && hasConversationStarted
+            ? "user"
+            : "system"
+          : role;
       messages.push({ role: mappedRole, content: text });
       continue;
     }

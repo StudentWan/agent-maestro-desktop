@@ -723,11 +723,18 @@ export function createResponsesStreamTransformer(
     let out = "";
     if (!streamState.sentInitial) out += emitInitial();
     if (!messageStarted) {
+      const hasOutputTokens = (usage?.output_tokens ?? 0) > 0;
+      if (finishReason === "length" && (reasoningStarted || hasOutputTokens)) {
+        // Output budget was exhausted during reasoning before assistant text
+        // or tool calls began. Surface a clean Responses `response.incomplete`
+        // (`max_output_tokens`) instead of failing & retrying identically.
+        out += emitCompletion();
+        return out;
+      }
       const abnormalFinish =
         finishReason !== null &&
         finishReason !== "stop" &&
         finishReason !== "tool_calls";
-      const hasOutputTokens = (usage?.output_tokens ?? 0) > 0;
       if (sawAnyChoice || reasoningStarted || abnormalFinish || hasOutputTokens) {
         // Model returned chunks/tokens (e.g. only reasoning or empty stop)
         // without producing assistant text or tool calls. Fail the response
@@ -788,6 +795,7 @@ export function createResponsesStreamTransformer(
             prompt_tokens?: number;
             completion_tokens?: number;
             total_tokens?: number;
+            reasoning_tokens?: number;
             prompt_tokens_details?: {
               cached_tokens?: number;
             };
@@ -803,7 +811,9 @@ export function createResponsesStreamTransformer(
         if (chunk.usage) {
           const cachedTokens = chunk.usage.prompt_tokens_details?.cached_tokens;
           const reasoningTokens =
-            chunk.usage.completion_tokens_details?.reasoning_tokens;
+            typeof chunk.usage.reasoning_tokens === "number"
+              ? chunk.usage.reasoning_tokens
+              : chunk.usage.completion_tokens_details?.reasoning_tokens;
           usage = {
             input_tokens: chunk.usage.prompt_tokens ?? 0,
             output_tokens: chunk.usage.completion_tokens ?? 0,

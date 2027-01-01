@@ -34,6 +34,7 @@ const FLAT_TOOL_SEPARATOR = "__";
  */
 export const MAX_FLATTENED_TOOL_NAME_LENGTH = 64;
 const HIGH_TOOL_COUNT_WARNING_THRESHOLD = 128;
+let lastWarnedHighToolCount: number | null = null;
 
 function namespaceKey(namespace: string, name: string): string {
   return `${namespace}${NAMESPACE_KEY_SEP}${name}`;
@@ -268,7 +269,11 @@ export function flattenResponsesTools(tools?: unknown[]): {
     out.push(tool);
   }
 
-  if (flattenedFunctionCount > HIGH_TOOL_COUNT_WARNING_THRESHOLD) {
+  if (
+    flattenedFunctionCount > HIGH_TOOL_COUNT_WARNING_THRESHOLD &&
+    flattenedFunctionCount !== lastWarnedHighToolCount
+  ) {
+    lastWarnedHighToolCount = flattenedFunctionCount;
     console.warn(
       `[Codex Tools] Flattened tool list contains ${flattenedFunctionCount} functions (above ${HIGH_TOOL_COUNT_WARNING_THRESHOLD}); some upstream providers may reject requests with >${HIGH_TOOL_COUNT_WARNING_THRESHOLD} tools.`,
     );

@@ -79,7 +79,9 @@ export function convertOpenAIToResponses(
 
   const cachedTokens = copilotResponse.usage?.prompt_tokens_details?.cached_tokens;
   const reasoningTokens =
-    copilotResponse.usage?.completion_tokens_details?.reasoning_tokens;
+    typeof copilotResponse.usage?.reasoning_tokens === "number"
+      ? copilotResponse.usage.reasoning_tokens
+      : copilotResponse.usage?.completion_tokens_details?.reasoning_tokens;
 
   return {
     id: `resp_${copilotResponse.id || Date.now()}`,

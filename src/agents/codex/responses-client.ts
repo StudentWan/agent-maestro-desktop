@@ -52,6 +52,34 @@ function resolveResponsesUrl(baseUrl: string): string {
   return `${normalized}/responses`;
 }
 
+/**
+ * Determine whether a Responses API request is user-initiated or an agent
+ * follow-up turn (e.g. submitting `function_call_output` / `custom_tool_call_output`
+ * after a tool call). Sending `X-Initiator: agent` prevents Copilot from
+ * charging autonomous tool-loop callbacks as fresh user-initiated requests.
+ */
+export function inferCodexResponsesInitiator(input: unknown): "user" | "agent" {
+  if (typeof input === "string") return "user";
+  if (!Array.isArray(input) || input.length === 0) return "user";
+  for (let i = input.length - 1; i >= 0; i--) {
+    const item = input[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as { type?: unknown; role?: unknown };
+    const itemType = typeof record.type === "string" ? record.type : undefined;
+    if (
+      itemType === "function_call_output" ||
+      itemType === "custom_tool_call_output" ||
+      itemType === "function_call" ||
+      itemType === "custom_tool_call" ||
+      itemType === "reasoning"
+    ) {
+      return "agent";
+    }
+    return record.role === "user" ? "user" : "agent";
+  }
+  return "user";
+}
+
 function hasVisionInput(body: unknown): boolean {
   if (!body || typeof body !== "object") return false;
   const input = (body as { input?: unknown }).input;
@@ -288,10 +316,14 @@ export class CopilotResponsesClient {
     // Only retry a rejected HTTP request, before any SSE events or tool calls
     // have reached Codex. Never replay a stream that has already started.
     for (let attempt = 0; ; attempt++) {
+      const initiator = inferCodexResponsesInitiator(
+        (requestBody as { input?: unknown }).input,
+      );
       const headers = {
         ...(stream
           ? buildCopilotStreamHeaders(tokenBundle.token)
           : buildCopilotHeaders(tokenBundle.token)),
+        "X-Initiator": initiator,
         ...visionHeader,
       };
       const response = await fetch(resolveResponsesUrl(tokenBundle.baseUrl), {

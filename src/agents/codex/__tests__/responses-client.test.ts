@@ -659,4 +659,36 @@ describe("CopilotResponsesClient", () => {
       });
     },
   );
+
+  it("sends X-Initiator=user for user turns and X-Initiator=agent for tool callback turns", async () => {
+    mockFetch
+      .mockResolvedValueOnce(createFetchResponse({ id: "resp_u", object: "response" }))
+      .mockResolvedValueOnce(createFetchResponse({ id: "resp_a1", object: "response" }))
+      .mockResolvedValueOnce(createFetchResponse({ id: "resp_a2", object: "response" }));
+
+    await client.createResponse({
+      model: "gpt-6.2-sol",
+      input: [{ role: "user", content: "hi" }],
+    });
+    await client.createResponse({
+      model: "gpt-6.2-sol",
+      input: [
+        { role: "user", content: "run cmd" },
+        { type: "function_call", call_id: "c1", name: "exec_command", arguments: "{}" },
+        { type: "function_call_output", call_id: "c1", output: "ok" },
+      ],
+    });
+    await client.createResponseStream({
+      model: "gpt-6.2-sol",
+      input: [
+        { role: "user", content: "apply" },
+        { type: "custom_tool_call", call_id: "c2", name: "apply_patch", input: "..." },
+        { type: "custom_tool_call_output", call_id: "c2", output: "done" },
+      ],
+    });
+
+    expect(mockFetch.mock.calls[0]?.[1]?.headers?.["X-Initiator"]).toBe("user");
+    expect(mockFetch.mock.calls[1]?.[1]?.headers?.["X-Initiator"]).toBe("agent");
+    expect(mockFetch.mock.calls[2]?.[1]?.headers?.["X-Initiator"]).toBe("agent");
+  });
 });

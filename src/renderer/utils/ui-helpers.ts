@@ -45,10 +45,10 @@ export function formatTokenPair(
   }`;
 }
 
-export function formatCacheRate(
+export function getCacheRatePercent(
   inputTokens?: number,
   cachedTokens?: number,
-): string | null {
+): number | null {
   if (
     typeof inputTokens !== "number" ||
     typeof cachedTokens !== "number" ||
@@ -59,8 +59,15 @@ export function formatCacheRate(
   ) {
     return null;
   }
-  const pct = Math.min(100, Math.round((cachedTokens / inputTokens) * 100));
-  return `${pct}%`;
+  return Math.min(100, Math.round((cachedTokens / inputTokens) * 100));
+}
+
+export function formatCacheRate(
+  inputTokens?: number,
+  cachedTokens?: number,
+): string | null {
+  const pct = getCacheRatePercent(inputTokens, cachedTokens);
+  return pct === null ? null : `${pct}%`;
 }
 
 export function formatDuration(ms: number): string {

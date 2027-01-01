@@ -36,7 +36,7 @@ import {
  * Fields we own (and clean up on remove):
  *   model_provider = "agent-maestro"
  *   [model_providers.agent-maestro]
- *     name, base_url, wire_api, request_timeout
+ *     name, base_url, wire_api, stream_idle_timeout_ms
  *
  * `model` is treated as user-owned in remove (we don't know whether it
  * was set by us or by the user) but is overwritten by `writeModel`.
@@ -181,7 +181,7 @@ function mergeProvider(
     name: PROVIDER_DISPLAY,
     base_url: `http://127.0.0.1:${port}/codex/v1`,
     wire_api: "responses",
-    request_timeout: 600,
+    stream_idle_timeout_ms: 600_000,
   };
   if (options?.requiresOpenaiAuth) {
     managedProvider.requires_openai_auth = true;
@@ -304,6 +304,7 @@ const DEFAULT_REASONING_DESCRIPTIONS: Record<string, string> = {
   medium: "Balances speed and reasoning depth for everyday tasks",
   high: "Maximizes reasoning depth for complex problems",
   xhigh: "Extra high reasoning effort for complex problems",
+  max: "Maximum reasoning depth for the hardest problems",
 };
 
 interface CodexCatalogModelEntry {
@@ -359,7 +360,12 @@ function buildCodexCatalogEntry(
 ): CodexCatalogModelEntry {
   const contextWindow = model.contextWindow ?? seed?.context_window ?? 128000;
   const reasoningEfforts = model.reasoningEfforts?.filter(
-    (e) => e === "low" || e === "medium" || e === "high" || e === "xhigh",
+    (e) =>
+      e === "low" ||
+      e === "medium" ||
+      e === "high" ||
+      e === "xhigh" ||
+      e === "max",
   );
   const supportedReasoningLevels =
     reasoningEfforts && reasoningEfforts.length > 0
@@ -391,7 +397,7 @@ function buildCodexCatalogEntry(
     shell_type: "shell_command",
     minimal_client_version: "0.124.0",
     base_instructions: "You are a coding assistant. Help the user with software development tasks.",
-    supports_reasoning_summaries: false,
+    supports_reasoning_summaries: true,
     truncation_policy: { mode: "tokens" as const, limit: 10000 },
     experimental_supported_tools: [],
     ...(seed ?? fallbackTemplate),
@@ -554,7 +560,12 @@ export async function syncCodexModelCatalog(
   }
   for (const [k, v] of await readCatalogSeed(catalogPath)) {
     if (!seed.has(k)) {
-      seed.set(k, v);
+      // Older Agent Maestro builds wrote supports_reasoning_summaries: false
+      // into our own managed catalog by default. Drop that stale managed flag
+      // so upgrading users pick up the new default, while still honoring any
+      // explicit setting from an external custom model_catalog_json above.
+      const { supports_reasoning_summaries: _staleManagedSummary, ...rest } = v;
+      seed.set(k, rest);
     }
   }
 

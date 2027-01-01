@@ -46,8 +46,11 @@ export function registerCodexModelsRoute(
 
     try {
       const includeLegacy = options?.getIncludeLegacyModels?.() ?? false;
+      const forceRefresh = c.req.query("refresh") === "1";
       const copilotModels = await fetchAvailableCodexModels(tokenManager, {
         includeLegacy,
+        forceRefresh,
+        signal: c.req.raw.signal,
       });
       const openaiEntries = options?.getAdditionalOpenAIEntries
         ? await options.getAdditionalOpenAIEntries().catch(() => [])

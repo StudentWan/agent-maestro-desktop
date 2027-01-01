@@ -3,7 +3,10 @@ import type { Context } from "hono";
 import { stream } from "hono/streaming";
 import { createParser } from "eventsource-parser";
 import type { CopilotClient } from "../../../copilot/client";
-import type { CopilotResponsesClient } from "../responses-client";
+import {
+  inferCodexResponsesInitiator,
+  type CopilotResponsesClient,
+} from "../responses-client";
 import { createResponsesItemIdNormalizer } from "../responses-stream";
 import {
   compressLargeInlineImages,
@@ -200,6 +203,35 @@ function isStreamableTransformedChunk(chunk: string): boolean {
  *   - Sets logged{Model,Stream,InputTokens,OutputTokens} on the Hono
  *     context so request-logger can render the row
  */
+function extractLoggedResponsesUsage(usage: unknown): {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  reasoningTokens?: number;
+} {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return {};
+  const rec = usage as {
+    input_tokens?: unknown;
+    output_tokens?: unknown;
+    input_tokens_details?: { cached_tokens?: unknown } | null;
+    output_tokens_details?: { reasoning_tokens?: unknown } | null;
+  };
+  const inputTokens =
+    typeof rec.input_tokens === "number" ? rec.input_tokens : undefined;
+  const outputTokens =
+    typeof rec.output_tokens === "number" ? rec.output_tokens : undefined;
+  const cached = rec.input_tokens_details?.cached_tokens;
+  const reasoning = rec.output_tokens_details?.reasoning_tokens;
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(typeof cached === "number" && cached > 0 ? { cachedTokens: cached } : {}),
+    ...(typeof reasoning === "number" && reasoning > 0
+      ? { reasoningTokens: reasoning }
+      : {}),
+  };
+}
+
 export function registerResponsesRoute(
   app: Hono,
   getClient: () => CodexResponsesServices | CopilotResponsesClient | null,
@@ -310,6 +342,22 @@ export function registerResponsesRoute(
       );
     }
 
+    if (typeof requestBody.input !== "string" && !Array.isArray(requestBody.input)) {
+      const message = "Field `input` must be a string or an array";
+      c.set("loggedError", message);
+      return c.json(
+        {
+          error: {
+            type: "invalid_request_error",
+            code: "invalid_input",
+            param: "input",
+            message,
+          },
+        },
+        400,
+      );
+    }
+
     const handleViaChatCompletions = async () => {
       if (!services.chat) {
         throw new Error("ChatCompletions fallback client is not configured");
@@ -333,6 +381,10 @@ export function registerResponsesRoute(
         }
       }
 
+      const chatInitiatorHeaders = {
+        "X-Initiator": inferCodexResponsesInitiator(requestBody.input),
+      };
+
       const openStreamWithReasoningFallback = async (
         req: CopilotCompletionRequest,
       ): Promise<Response> => {
@@ -341,6 +393,7 @@ export function registerResponsesRoute(
           try {
             return await chatClient.chatCompletionStream(currentReq, {
               signal: abortController.signal,
+              headers: chatInitiatorHeaders,
             });
           } catch (error) {
             if (currentReq.reasoning_effort && isReasoningEffortRejectedError(error)) {
@@ -358,6 +411,7 @@ export function registerResponsesRoute(
         }
         return await chatClient.chatCompletionStream(currentReq, {
           signal: abortController.signal,
+          headers: chatInitiatorHeaders,
         });
       };
 
@@ -367,12 +421,14 @@ export function registerResponsesRoute(
         try {
           return await chatClient.chatCompletion(req, {
             signal: abortController.signal,
+            headers: chatInitiatorHeaders,
           });
         } catch (error) {
           if (req.reasoning_effort && isReasoningEffortRejectedError(error)) {
             const { reasoning_effort: _, ...withoutEffort } = req;
             return await chatClient.chatCompletion(withoutEffort, {
               signal: abortController.signal,
+              headers: chatInitiatorHeaders,
             });
           }
           throw error;
@@ -588,10 +644,8 @@ export function registerResponsesRoute(
           } finally {
             reqSignal?.removeEventListener("abort", onRequestAbort);
             if (updateRequestLog && sharedState?.usage) {
-              updateRequestLog({
-                inputTokens: sharedState.usage.input_tokens,
-                outputTokens: sharedState.usage.output_tokens,
-              });
+              const metrics = extractLoggedResponsesUsage(sharedState.usage);
+              updateRequestLog(metrics);
             }
           }
         });
@@ -618,8 +672,11 @@ export function registerResponsesRoute(
         }
 
         if (lastResponsesPayload.usage) {
-          c.set("loggedInputTokens", lastResponsesPayload.usage.input_tokens);
-          c.set("loggedOutputTokens", lastResponsesPayload.usage.output_tokens);
+          const metrics = extractLoggedResponsesUsage(lastResponsesPayload.usage);
+          if (metrics.inputTokens !== undefined) c.set("loggedInputTokens", metrics.inputTokens);
+          if (metrics.outputTokens !== undefined) c.set("loggedOutputTokens", metrics.outputTokens);
+          if (metrics.cachedTokens !== undefined) c.set("loggedCachedTokens", metrics.cachedTokens);
+          if (metrics.reasoningTokens !== undefined) c.set("loggedReasoningTokens", metrics.reasoningTokens);
         }
         return c.json(lastResponsesPayload);
       } finally {
@@ -694,6 +751,8 @@ export function registerResponsesRoute(
 
           let finalInputTokens: number | undefined;
           let finalOutputTokens: number | undefined;
+          let finalCachedTokens: number | undefined;
+          let finalReasoningTokens: number | undefined;
           let finalStreamError: string | undefined;
           let maxSequenceNumber = -1;
           let lastResponseId: string | undefined;
@@ -711,7 +770,7 @@ export function registerResponsesRoute(
                   sequence_number?: unknown;
                   response?: {
                     id?: unknown;
-                    usage?: { input_tokens?: unknown; output_tokens?: unknown };
+                    usage?: unknown;
                     error?: { message?: unknown };
                   };
                   error?: { message?: unknown };
@@ -730,12 +789,12 @@ export function registerResponsesRoute(
                   parsed.type === "response.completed" ||
                   parsed.type === "response.incomplete"
                 ) {
-                  const usage = parsed.response?.usage;
-                  if (typeof usage?.input_tokens === "number") {
-                    finalInputTokens = usage.input_tokens;
-                  }
-                  if (typeof usage?.output_tokens === "number") {
-                    finalOutputTokens = usage.output_tokens;
+                  const metrics = extractLoggedResponsesUsage(parsed.response?.usage);
+                  if (metrics.inputTokens !== undefined) finalInputTokens = metrics.inputTokens;
+                  if (metrics.outputTokens !== undefined) finalOutputTokens = metrics.outputTokens;
+                  if (metrics.cachedTokens !== undefined) finalCachedTokens = metrics.cachedTokens;
+                  if (metrics.reasoningTokens !== undefined) {
+                    finalReasoningTokens = metrics.reasoningTokens;
                   }
                 } else if (parsed.type === "response.failed") {
                   const msg = parsed.response?.error?.message ?? parsed.message;
@@ -799,11 +858,17 @@ export function registerResponsesRoute(
               updateRequestLog &&
               (finalInputTokens !== undefined ||
                 finalOutputTokens !== undefined ||
+                finalCachedTokens !== undefined ||
+                finalReasoningTokens !== undefined ||
                 finalStreamError !== undefined)
             ) {
               updateRequestLog({
                 ...(finalInputTokens !== undefined ? { inputTokens: finalInputTokens } : {}),
                 ...(finalOutputTokens !== undefined ? { outputTokens: finalOutputTokens } : {}),
+                ...(finalCachedTokens !== undefined ? { cachedTokens: finalCachedTokens } : {}),
+                ...(finalReasoningTokens !== undefined
+                  ? { reasoningTokens: finalReasoningTokens }
+                  : {}),
                 ...(finalStreamError !== undefined ? { error: finalStreamError } : {}),
               });
             }
@@ -815,14 +880,15 @@ export function registerResponsesRoute(
         const responseJson = (await services.responses.createResponse(requestBody, {
           signal: abortController.signal,
         })) as {
-          usage?: { input_tokens?: number; output_tokens?: number };
+          usage?: unknown;
         };
         if (responseJson.usage) {
-          if (typeof responseJson.usage.input_tokens === "number") {
-            c.set("loggedInputTokens", responseJson.usage.input_tokens);
-          }
-          if (typeof responseJson.usage.output_tokens === "number") {
-            c.set("loggedOutputTokens", responseJson.usage.output_tokens);
+          const metrics = extractLoggedResponsesUsage(responseJson.usage);
+          if (metrics.inputTokens !== undefined) c.set("loggedInputTokens", metrics.inputTokens);
+          if (metrics.outputTokens !== undefined) c.set("loggedOutputTokens", metrics.outputTokens);
+          if (metrics.cachedTokens !== undefined) c.set("loggedCachedTokens", metrics.cachedTokens);
+          if (metrics.reasoningTokens !== undefined) {
+            c.set("loggedReasoningTokens", metrics.reasoningTokens);
           }
         }
         return c.json(responseJson);
@@ -907,6 +973,8 @@ export function registerResponsesRoute(
 
             let finalInputTokens: number | undefined;
             let finalOutputTokens: number | undefined;
+            let finalCachedTokens: number | undefined;
+            let finalReasoningTokens: number | undefined;
             let finalStreamError: string | undefined;
             let maxSequenceNumber = -1;
             let lastResponseId: string | undefined;
@@ -924,7 +992,7 @@ export function registerResponsesRoute(
                     sequence_number?: unknown;
                     response?: {
                       id?: unknown;
-                      usage?: { input_tokens?: unknown; output_tokens?: unknown };
+                      usage?: unknown;
                       error?: { message?: unknown };
                     };
                     error?: { message?: unknown };
@@ -943,12 +1011,12 @@ export function registerResponsesRoute(
                     parsed.type === "response.completed" ||
                     parsed.type === "response.incomplete"
                   ) {
-                    const usage = parsed.response?.usage;
-                    if (typeof usage?.input_tokens === "number") {
-                      finalInputTokens = usage.input_tokens;
-                    }
-                    if (typeof usage?.output_tokens === "number") {
-                      finalOutputTokens = usage.output_tokens;
+                    const metrics = extractLoggedResponsesUsage(parsed.response?.usage);
+                    if (metrics.inputTokens !== undefined) finalInputTokens = metrics.inputTokens;
+                    if (metrics.outputTokens !== undefined) finalOutputTokens = metrics.outputTokens;
+                    if (metrics.cachedTokens !== undefined) finalCachedTokens = metrics.cachedTokens;
+                    if (metrics.reasoningTokens !== undefined) {
+                      finalReasoningTokens = metrics.reasoningTokens;
                     }
                   } else if (parsed.type === "response.failed") {
                     const msg = parsed.response?.error?.message ?? parsed.message;
@@ -1023,11 +1091,17 @@ export function registerResponsesRoute(
                 updateRequestLog &&
                 (finalInputTokens !== undefined ||
                   finalOutputTokens !== undefined ||
+                  finalCachedTokens !== undefined ||
+                  finalReasoningTokens !== undefined ||
                   finalStreamError !== undefined)
               ) {
                 updateRequestLog({
                   ...(finalInputTokens !== undefined ? { inputTokens: finalInputTokens } : {}),
                   ...(finalOutputTokens !== undefined ? { outputTokens: finalOutputTokens } : {}),
+                  ...(finalCachedTokens !== undefined ? { cachedTokens: finalCachedTokens } : {}),
+                  ...(finalReasoningTokens !== undefined
+                    ? { reasoningTokens: finalReasoningTokens }
+                    : {}),
                   ...(finalStreamError !== undefined ? { error: finalStreamError } : {}),
                 });
               }
@@ -1040,15 +1114,16 @@ export function registerResponsesRoute(
           c.req.raw.headers,
           { signal: abortController.signal },
         )) as {
-          usage?: { input_tokens?: number; output_tokens?: number };
+          usage?: unknown;
         };
         reqSignal?.removeEventListener("abort", onRequestAbort);
         if (responseJson.usage) {
-          if (typeof responseJson.usage.input_tokens === "number") {
-            c.set("loggedInputTokens", responseJson.usage.input_tokens);
-          }
-          if (typeof responseJson.usage.output_tokens === "number") {
-            c.set("loggedOutputTokens", responseJson.usage.output_tokens);
+          const metrics = extractLoggedResponsesUsage(responseJson.usage);
+          if (metrics.inputTokens !== undefined) c.set("loggedInputTokens", metrics.inputTokens);
+          if (metrics.outputTokens !== undefined) c.set("loggedOutputTokens", metrics.outputTokens);
+          if (metrics.cachedTokens !== undefined) c.set("loggedCachedTokens", metrics.cachedTokens);
+          if (metrics.reasoningTokens !== undefined) {
+            c.set("loggedReasoningTokens", metrics.reasoningTokens);
           }
         }
         return c.json(responseJson);

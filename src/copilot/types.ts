@@ -78,6 +78,8 @@ export interface CopilotCompletionResponse {
     prompt_tokens_details?: {
       cached_tokens?: number;
     };
+    /** Top-level reasoning token count emitted by some Copilot backends (e.g. Gemini). */
+    reasoning_tokens?: number;
     completion_tokens_details?: {
       reasoning_tokens?: number;
     };
