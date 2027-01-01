@@ -6,7 +6,8 @@ import {
   formatCacheRate,
   formatDuration,
   formatErrorBody,
-  formatTokenPair,
+  formatTokenCount,
+  getCacheRatePercent,
   isHealthProbe,
   type LogFilter,
   type RequestClientKind,
@@ -205,7 +206,15 @@ export default function RequestLog({ logs, onClear }: Props) {
                   <th className="text-left py-2 pr-3">Time</th>
                   <th className="text-left py-2 pr-3">Client</th>
                   <th className="text-left py-2 pr-3">Model / Route</th>
-                  <th className="text-left py-2 pr-3">Tokens</th>
+                  <th
+                    className="text-left py-2 pr-3"
+                    title="Input tokens / Output tokens · Prompt cache hit rate (% of input tokens served from cache)"
+                  >
+                    Tokens{" "}
+                    <span className="font-normal text-slate-500">
+                      (In / Out · Cache)
+                    </span>
+                  </th>
                   <th className="text-left py-2 pr-3">Thinking</th>
                   <th className="text-left py-2 pr-3">Status</th>
                   <th className="text-right py-2">Duration</th>
@@ -226,7 +235,21 @@ export default function RequestLog({ logs, onClear }: Props) {
                       : log.status === 429
                         ? "text-amber-300"
                         : "text-rose-400";
-                  const cacheRate = formatCacheRate(log.inputTokens, log.cachedTokens);
+                  const cachePct = getCacheRatePercent(log.inputTokens, log.cachedTokens);
+                  const cacheRate = cachePct !== null ? `${cachePct}%` : null;
+                  const cacheBadgeTone =
+                    cachePct === null
+                      ? ""
+                      : cachePct >= 70
+                        ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                        : cachePct >= 30
+                          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                          : "bg-slate-800/90 text-slate-400 border-slate-700";
+                  const hasIn =
+                    typeof log.inputTokens === "number" && Number.isFinite(log.inputTokens);
+                  const hasOut =
+                    typeof log.outputTokens === "number" && Number.isFinite(log.outputTokens);
+                  const isInFlight = log.stream && hasIn && !hasOut && !isError;
 
                   return (
                     <React.Fragment key={log.id}>
@@ -258,13 +281,40 @@ export default function RequestLog({ logs, onClear }: Props) {
                           </span>
                         </td>
                         <td className="py-2 pr-3 font-mono text-slate-300 whitespace-nowrap">
-                          <span>{formatTokenPair(log.inputTokens, log.outputTokens)}</span>
-                          {cacheRate && (
-                            <span
-                              title={`${log.cachedTokens?.toLocaleString()} cached prompt tokens (${cacheRate} hit)`}
-                              className="ml-1.5 px-1 py-0.2 rounded text-[10px] bg-emerald-500/10 text-emerald-300/90 border border-emerald-500/25"
-                            >
-                              {cacheRate}
+                          {!hasIn && !hasOut ? (
+                            <span className="text-slate-600">-</span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5">
+                              <span
+                                title={
+                                  `Input: ${hasIn ? log.inputTokens!.toLocaleString() : "-"} tokens\n` +
+                                  `Output: ${hasOut ? log.outputTokens!.toLocaleString() : isInFlight ? "streaming..." : "-"} tokens`
+                                }
+                              >
+                                <span className="text-slate-500">in</span>{" "}
+                                <span className="text-slate-200">
+                                  {hasIn ? formatTokenCount(log.inputTokens) : "-"}
+                                </span>
+                                <span className="text-slate-600 mx-1">/</span>
+                                <span className="text-slate-500">out</span>{" "}
+                                {hasOut ? (
+                                  <span className="text-slate-200">
+                                    {formatTokenCount(log.outputTokens)}
+                                  </span>
+                                ) : isInFlight ? (
+                                  <span className="text-sky-400/90">…</span>
+                                ) : (
+                                  <span className="text-slate-500">-</span>
+                                )}
+                              </span>
+                              {cacheRate && (
+                                <span
+                                  title={`Prompt cache hit: ${log.cachedTokens?.toLocaleString()} / ${log.inputTokens?.toLocaleString()} input tokens (${cacheRate})`}
+                                  className={`px-1.5 py-0.2 rounded text-[10px] border ${cacheBadgeTone}`}
+                                >
+                                  cache {cacheRate}
+                                </span>
+                              )}
                             </span>
                           )}
                         </td>
@@ -353,23 +403,23 @@ function RowDetails({ log }: { log: RequestLogEntry }) {
         </span>
         {log.inputTokens !== undefined && (
           <span>
-            <span className="text-slate-500">In:</span>{" "}
+            <span className="text-slate-500">Input:</span>{" "}
             <span className="text-slate-200">{log.inputTokens.toLocaleString()}</span>
           </span>
         )}
         {log.outputTokens !== undefined && (
           <span>
-            <span className="text-slate-500">Out:</span>{" "}
+            <span className="text-slate-500">Output:</span>{" "}
             <span className="text-slate-200">{log.outputTokens.toLocaleString()}</span>
           </span>
         )}
         {log.cachedTokens !== undefined && log.cachedTokens > 0 && (
           <span>
-            <span className="text-slate-500">Cached:</span>{" "}
+            <span className="text-slate-500">Cache Hit:</span>{" "}
             <span className="text-emerald-300">
               {log.cachedTokens.toLocaleString()}
               {formatCacheRate(log.inputTokens, log.cachedTokens)
-                ? ` (${formatCacheRate(log.inputTokens, log.cachedTokens)})`
+                ? ` (${formatCacheRate(log.inputTokens, log.cachedTokens)} of input)`
                 : ""}
             </span>
           </span>

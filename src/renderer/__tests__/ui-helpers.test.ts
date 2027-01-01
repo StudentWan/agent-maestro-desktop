@@ -9,6 +9,7 @@ import {
   formatErrorBody,
   formatTokenCount,
   formatTokenPair,
+  getCacheRatePercent,
   isHealthProbe,
 } from "../utils/ui-helpers";
 import type { RequestLogEntry } from "../../shared/types";
@@ -55,6 +56,8 @@ describe("renderer ui-helpers", () => {
     expect(formatCacheRate(5080, 0)).toBeNull();
     expect(formatCacheRate(5080, 5063)).toBe("100%");
     expect(formatCacheRate(5771, 3714)).toBe("64%");
+    expect(getCacheRatePercent(578_000, 62_400)).toBe(11);
+    expect(getCacheRatePercent(5080, 0)).toBeNull();
 
     expect(formatDuration(450)).toBe("450ms");
     expect(formatDuration(4230)).toBe("4.2s");

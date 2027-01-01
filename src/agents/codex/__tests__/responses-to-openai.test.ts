@@ -837,7 +837,7 @@ describe("convertResponsesToOpenAI", () => {
         tool_call_id: "call_missing_2",
         content: "[No tool output recorded]",
       },
-      { role: "system", content: "subagent forked" },
+      { role: "user", content: "subagent forked" },
       { role: "user", content: "continue" },
     ]);
   });
@@ -1104,6 +1104,30 @@ describe("convertResponsesToOpenAI", () => {
     expect(result.messages).toEqual([
       { role: "user", content: "first question" },
       { role: "user", content: "why was there no output?" },
+    ]);
+  });
+
+  it("keeps leading developer messages as system on Gemini but demotes mid-conversation developer updates to user to preserve prompt cache", () => {
+    const req: ResponsesRequest = {
+      model: "gemini-4-neon",
+      instructions: "Base system instructions.",
+      input: [
+        { role: "developer", content: "Initial app context" },
+        { role: "user", content: "Run tests" },
+        { role: "assistant", content: "Running tests now." },
+        { role: "developer", content: "<command_sessions>running 12345</command_sessions>" },
+        { role: "user", content: "Continue" },
+      ],
+    };
+
+    const result = convertResponsesToOpenAI(req);
+    expect(result.messages).toEqual([
+      { role: "system", content: "Base system instructions." },
+      { role: "system", content: "Initial app context" },
+      { role: "user", content: "Run tests" },
+      { role: "assistant", content: "Running tests now." },
+      { role: "user", content: "<command_sessions>running 12345</command_sessions>" },
+      { role: "user", content: "Continue" },
     ]);
   });
 });
