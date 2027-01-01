@@ -45,7 +45,7 @@ describe("Codex local-config (parse → merge → stringify)", () => {
       name: "Agent Maestro Desktop",
       base_url: "http://127.0.0.1:23337/codex/v1",
       wire_api: "responses",
-      request_timeout: 600,
+      stream_idle_timeout_ms: 600000,
     });
   });
 
@@ -241,7 +241,7 @@ model_provider = "aoai-1"
       name: "Agent Maestro Desktop",
       base_url: "http://127.0.0.1:23337/codex/v1",
       wire_api: "responses",
-      request_timeout: 600,
+      stream_idle_timeout_ms: 600000,
       requires_openai_auth: true,
     });
 
@@ -252,7 +252,7 @@ model_provider = "aoai-1"
       name: "Agent Maestro Desktop",
       base_url: "http://127.0.0.1:23337/codex/v1",
       wire_api: "responses",
-      request_timeout: 600,
+      stream_idle_timeout_ms: 600000,
     });
     expect(
       disabled.model_providers?.[PROVIDER_NAME]?.requires_openai_auth,
@@ -615,6 +615,70 @@ model_provider = "aoai-1"
         ["gemini-4-neon", false, false],
         ["openai/gpt-6.3-astra", false, true],
       ]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("includes max reasoning effort and defaults supports_reasoning_summaries to true when no seed overrides it", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "codex-max-effort-test-"));
+    try {
+      const catalogPath = path.join(tmpDir, "agent-maestro-models.json");
+      const configPath = path.join(tmpDir, "config.toml");
+      await syncCodexModelCatalog(
+        [
+          {
+            id: "gpt-6.2-sol",
+            name: "GPT-6.2 Sol",
+            contextWindow: 1050000,
+            reasoningEfforts: ["none", "low", "medium", "high", "xhigh", "max"],
+          },
+        ],
+        { configPath, catalogPath },
+      );
+
+      const catalog = JSON.parse(readFileSync(catalogPath, "utf-8")) as {
+        models: Array<{
+          slug: string;
+          supports_reasoning_summaries: boolean;
+          supported_reasoning_levels: Array<{ effort: string; description: string }>;
+        }>;
+      };
+      expect(catalog.models).toHaveLength(1);
+      expect(catalog.models[0].supports_reasoning_summaries).toBe(true);
+      expect(
+        catalog.models[0].supported_reasoning_levels.map((r) => r.effort),
+      ).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("replaces legacy request_timeout with stream_idle_timeout_ms when re-applying config", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "codex-timeout-upgrade-test-"));
+    try {
+      const configPath = path.join(tmpDir, "config.toml");
+      writeFileSync(
+        configPath,
+        [
+          'model = "gpt-6.2-sol"',
+          'model_provider = "agent-maestro"',
+          '',
+          '[model_providers.agent-maestro]',
+          'name = "Agent Maestro Desktop"',
+          'base_url = "http://127.0.0.1:23337/codex/v1"',
+          'wire_api = "responses"',
+          'request_timeout = 600',
+          '',
+        ].join("\n"),
+      );
+
+      await applyCodexConfig(23337, { configPath });
+      const parsed = parse(readFileSync(configPath, "utf-8")) as {
+        model_providers?: Record<string, Record<string, unknown>>;
+      };
+      expect(parsed.model_providers?.[PROVIDER_NAME]?.request_timeout).toBeUndefined();
+      expect(parsed.model_providers?.[PROVIDER_NAME]?.stream_idle_timeout_ms).toBe(600000);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -15,7 +15,7 @@ describe("Codex remote-config script generators", () => {
     expect(script).toContain("agent-maestro");
     expect(script).toContain("http://127.0.0.1:23337/codex/v1");
     expect(script).toContain("data['model'] = 'gpt-5'");
-    expect(script).toContain("'request_timeout': 600");
+    expect(script).toContain("'stream_idle_timeout_ms': 600000");
   });
 
   it("write script omits the model assignment when model is empty", () => {

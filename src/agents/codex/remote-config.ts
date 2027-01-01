@@ -450,7 +450,7 @@ mps['${PROVIDER_NAME}'] = {
     'name': '${PROVIDER_DISPLAY}',
     'base_url': 'http://127.0.0.1:${port}/codex/v1',
     'wire_api': 'responses',
-    'request_timeout': 600,
+    'stream_idle_timeout_ms': 600000,
 }
 data['model_providers'] = mps
 _atomic_dump_text(_toml_dump(data), p)

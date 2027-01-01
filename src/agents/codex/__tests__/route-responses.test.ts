@@ -2514,4 +2514,182 @@ describe("codex responses route", () => {
       expect(body.error?.type).toBe("invalid_request_error");
     }
   });
+
+  it("returns 400 invalid_input when input is missing or neither string nor array", async () => {
+    const app = new Hono();
+    registerResponsesRoute(app, () => makeClient({}));
+
+    for (const payload of [
+      { model: "gemini-4-neon" },
+      { model: "gemini-4-neon", input: { role: "user", content: "hi" } },
+      { model: "gpt-6.2-sol", input: 42 },
+    ]) {
+      const res = await app.request("/codex/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(body.error?.code).toBe("invalid_input");
+    }
+  });
+
+  it("sends X-Initiator=agent on ChatCompletions for tool-output turns even with multimodal view_image outputs", async () => {
+    const chatCompletion = vi.fn().mockResolvedValue({
+      id: "cmpl_img",
+      object: "chat.completion",
+      created: 1700000000,
+      model: "gemini-4-neon",
+      choices: [{ index: 0, message: { role: "assistant", content: "Saw image" }, finish_reason: "stop" }],
+      usage: {
+        prompt_tokens: 1000,
+        completion_tokens: 120,
+        total_tokens: 1120,
+        reasoning_tokens: 80,
+        prompt_tokens_details: { cached_tokens: 750 },
+      },
+    });
+    const logged: Array<Record<string, unknown>> = [];
+    const app = new Hono();
+    app.use("*", createRequestLogger((entry) => logged.push(entry as unknown as Record<string, unknown>)));
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion, chatCompletionStream: vi.fn() },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: [
+          { role: "user", content: "inspect screenshot" },
+          { type: "function_call", call_id: "call_img", name: "view_image", arguments: "{}" },
+          {
+            type: "function_call_output",
+            call_id: "call_img",
+            output: [{ type: "input_image", image_url: "https://example.com/a.png" }],
+          },
+        ],
+        stream: false,
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.usage?.output_tokens_details?.reasoning_tokens).toBe(80);
+    expect(chatCompletion.mock.calls[0]?.[1]?.headers?.["X-Initiator"]).toBe("agent");
+    expect(logged[logged.length - 1]).toMatchObject({
+      inputTokens: 1000,
+      outputTokens: 120,
+      cachedTokens: 750,
+      reasoningTokens: 80,
+    });
+  });
+
+  it("logs cachedTokens and reasoningTokens on streaming native /responses and ChatCompletions routes", async () => {
+    const encoder = new TextEncoder();
+    const createResponseStream = vi.fn().mockResolvedValue({
+      response: {
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: response.completed\ndata: {"type":"response.completed","sequence_number":0,"response":{"id":"resp_log","usage":{"input_tokens":5000,"output_tokens":90,"input_tokens_details":{"cached_tokens":4500},"output_tokens_details":{"reasoning_tokens":60}}}}\n\n',
+              ),
+            );
+            controller.close();
+          },
+        }),
+      } as unknown as Response,
+    });
+
+    const chatCompletionStream = vi.fn().mockResolvedValue({
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'data: {"choices":[{"index":0,"delta":{"reasoning_text":"think"},"finish_reason":null}]}\n\n' +
+                'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2000,"completion_tokens":50,"total_tokens":2050,"reasoning_tokens":35,"prompt_tokens_details":{"cached_tokens":1600}}}\n\n' +
+                'data: [DONE]\n\n',
+            ),
+          );
+          controller.close();
+        },
+      }),
+    } as unknown as Response);
+
+    const logged: Array<Record<string, unknown>> = [];
+    const app = new Hono();
+    app.use("*", createRequestLogger((entry) => logged.push(entry as unknown as Record<string, unknown>)));
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({ createResponseStream }),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+    }));
+
+    const r1 = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi", stream: true }),
+    });
+    expect(r1.status).toBe(200);
+    await r1.text();
+    expect(logged[logged.length - 1]).toMatchObject({
+      inputTokens: 5000,
+      outputTokens: 90,
+      cachedTokens: 4500,
+      reasoningTokens: 60,
+    });
+
+    const r2 = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-neon", input: "hi", stream: true }),
+    });
+    expect(r2.status).toBe(200);
+    await r2.text();
+    expect(logged[logged.length - 1]).toMatchObject({
+      inputTokens: 2000,
+      outputTokens: 50,
+      cachedTokens: 1600,
+      reasoningTokens: 35,
+    });
+  });
+
+  it("does not trigger empty-completion retry when Gemini hits finish_reason=length during reasoning", async () => {
+    const encoder = new TextEncoder();
+    const chatCompletionStream = vi.fn().mockResolvedValue({
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'data: {"choices":[{"index":0,"delta":{"reasoning_text":"budget exhausted"},"finish_reason":null}]}\n\n' +
+                'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":100,"completion_tokens":16,"total_tokens":116,"reasoning_tokens":16}}\n\n' +
+                'data: [DONE]\n\n',
+            ),
+          );
+          controller.close();
+        },
+      }),
+    } as unknown as Response);
+
+    const app = new Hono();
+    registerResponsesRoute(app, () => ({
+      responses: makeClient({}),
+      chat: { chatCompletion: vi.fn(), chatCompletionStream },
+    }));
+
+    const res = await app.request("/codex/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-neon", input: "write essay", max_output_tokens: 16, stream: true }),
+    });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(chatCompletionStream).toHaveBeenCalledTimes(1);
+    expect(text).toContain('"type":"response.incomplete"');
+    expect(text).toContain('"reason":"max_output_tokens"');
+    expect(text).not.toContain('"type":"response.failed"');
+  });
 });

@@ -187,6 +187,83 @@ describe("fetchAvailableCodexModels", () => {
     expect(resolveCodexReasoningEffort("gemini-4-hydrogen", "xhigh")).toBe("high");
     expect(resolveCodexReasoningEffort("unknown-model", "high")).toBeUndefined();
   });
+
+  it("caches raw Copilot catalog within TTL and respects forceRefresh", async () => {
+    mockFetch
+      .mockResolvedValueOnce(
+        createFetchResponse({
+          data: [
+            {
+              id: "gpt-6.2-sol",
+              name: "GPT-6.2 Sol",
+              version: "gpt-6.2-sol",
+              supported_endpoints: ["/responses"],
+              capabilities: { type: "chat", limits: { max_prompt_tokens: 1050000 } },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        createFetchResponse({
+          data: [
+            {
+              id: "gemini-4-neon",
+              name: "Gemini 4 Neon",
+              version: "gemini-4-neon",
+              supported_endpoints: ["/chat/completions"],
+              capabilities: { type: "chat", limits: { max_prompt_tokens: 983040 } },
+            },
+          ],
+        }),
+      );
+
+    const first = await fetchAvailableCodexModels(tokenManager);
+    const second = await fetchAvailableCodexModels(tokenManager);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(first.map((m) => m.id)).toEqual(["gpt-6.2-sol"]);
+    expect(second.map((m) => m.id)).toEqual(["gpt-6.2-sol"]);
+
+    const refreshed = await fetchAvailableCodexModels(tokenManager, { forceRefresh: true });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(refreshed.map((m) => m.id)).toEqual(["gemini-4-neon"]);
+  });
+
+  it("coalesces concurrent catalog fetches and isolates caller abort from sibling callers", async () => {
+    let resolveFetch!: (val: unknown) => void;
+    mockFetch.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    const caller1Abort = new AbortController();
+    const p1 = fetchAvailableCodexModels(tokenManager, { signal: caller1Abort.signal });
+    const p2 = fetchAvailableCodexModels(tokenManager);
+
+    // Wait a macrotask for both callers to resolve token bundle and join the same in-flight fetch
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    caller1Abort.abort();
+    await expect(p1).rejects.toThrow();
+
+    resolveFetch(
+      createFetchResponse({
+        data: [
+          {
+            id: "gpt-6.2-sol",
+            name: "GPT-6.2 Sol",
+            version: "gpt-6.2-sol",
+            supported_endpoints: ["/responses"],
+            capabilities: { type: "chat" },
+          },
+        ],
+      }),
+    );
+    const result2 = await p2;
+    expect(result2.map((m) => m.id)).toEqual(["gpt-6.2-sol"]);
+  });
 });
 
 describe("isSupportedCodexModel & isLegacyCodexModel", () => {
@@ -231,6 +308,7 @@ describe("isSupportedCodexModel & isLegacyCodexModel", () => {
   });
 
   it("captures max_output_tokens from Copilot capabilities.limits", async () => {
+    resetCodexModelRoutingCache();
     const tokenManager = {
       getToken: vi.fn().mockResolvedValue("jwt"),
       getTokenBundle: vi.fn().mockResolvedValue({

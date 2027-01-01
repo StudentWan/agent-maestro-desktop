@@ -150,7 +150,7 @@ function normalizeInput(input: ResponsesRequest["input"]): ResponsesInputItem[] 
       } satisfies ResponsesMessageInput,
     ];
   }
-  return input;
+  return Array.isArray(input) ? input : [];
 }
 
 type ToolCallInputItem =
