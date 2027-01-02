@@ -83,9 +83,14 @@ const api = {
 
   // Codespace
   codespace: {
+    getAutoBridgeEnabled: (): Promise<boolean> =>
+      ipcRenderer.invoke("codespace:get-auto-bridge-enabled" satisfies IpcChannels),
+    setAutoBridgeEnabled: (enabled: boolean): Promise<void> =>
+      ipcRenderer.invoke("codespace:set-auto-bridge-enabled" satisfies IpcChannels, enabled),
     checkGhCli: () => ipcRenderer.invoke("codespace:check-gh-cli" satisfies IpcChannels),
     list: () => ipcRenderer.invoke("codespace:list" satisfies IpcChannels),
-    listActiveVscode: () => ipcRenderer.invoke("codespace:list-active-vscode" satisfies IpcChannels),
+    listActiveVscode: (refresh = false) =>
+      ipcRenderer.invoke("codespace:list-active-vscode" satisfies IpcChannels, refresh),
     connect: (name: string) => ipcRenderer.invoke("codespace:connect" satisfies IpcChannels, name),
     disconnect: (name: string) => ipcRenderer.invoke("codespace:disconnect" satisfies IpcChannels, name),
     disconnectAll: () => ipcRenderer.invoke("codespace:disconnect-all" satisfies IpcChannels),

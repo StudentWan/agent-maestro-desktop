@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { extractCandidateNames, VsCodeCodespaceDetector } from "../vscode-detector";
 import type { CodespaceInfo } from "../types";
 import type { ProcessInfo } from "../process-list";
@@ -407,5 +407,151 @@ describe("VsCodeCodespaceDetector", () => {
 
     expect(events).toHaveLength(2);
     expect(events[1].size).toBe(0);
+  });
+});
+
+describe("Codespace background scan cadence", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("runs once at startup, then every 30 seconds after both local scans come back empty", async () => {
+    const listWindowTitles = vi.fn().mockResolvedValue([]);
+    const listProcesses = vi.fn().mockResolvedValue([]);
+    const listCodespaces = vi.fn().mockResolvedValue([]);
+    const det = new VsCodeCodespaceDetector({ listWindowTitles, listProcesses, listCodespaces });
+
+    det.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listWindowTitles).toHaveBeenCalledTimes(1);
+    expect(listProcesses).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(listWindowTitles).toHaveBeenCalledTimes(1);
+    expect(listProcesses).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(listWindowTitles).toHaveBeenCalledTimes(3);
+    expect(listProcesses).toHaveBeenCalledTimes(3);
+    expect(listCodespaces).not.toHaveBeenCalled();
+
+    det.stop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(listProcesses).toHaveBeenCalledTimes(3);
+  });
+
+  it("bypasses the idle delay for a manual scan and returns to 10-second polling on activity", async () => {
+    const info = csInfo("foo-bar-baz-q");
+    const listWindowTitles = vi.fn().mockResolvedValueOnce([])
+      .mockResolvedValue(["file [Codespaces: foo-bar-baz-q] - Visual Studio Code"]);
+    const det = new VsCodeCodespaceDetector({
+      listWindowTitles,
+      listProcesses: async () => [],
+      listCodespaces: async () => [info],
+    });
+
+    det.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(listWindowTitles).toHaveBeenCalledTimes(1);
+    expect(det.getCurrent().size).toBe(0);
+
+    await det.tick();
+    expect(listWindowTitles).toHaveBeenCalledTimes(2);
+    expect(det.getCurrent().get(info.name)).toBe(info);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(listWindowTitles).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the active cadence for a local candidate even before GitHub reports it Available", async () => {
+    const listWindowTitles = vi.fn().mockResolvedValue(["[Codespaces: foo-bar-baz-q] - Visual Studio Code"]);
+    const det = new VsCodeCodespaceDetector({
+      listWindowTitles,
+      listProcesses: async () => [],
+      listCodespaces: async () => [{ ...csInfo("foo-bar-baz-q"), state: "Starting" }],
+    });
+
+    det.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(listWindowTitles).toHaveBeenCalledTimes(2);
+    expect(det.getCurrent().size).toBe(0);
+  });
+
+  it("bypasses an existing idle delay while an auto-bridge is active", async () => {
+    let active = false;
+    const listProcesses = vi.fn().mockResolvedValue([]);
+    const det = new VsCodeCodespaceDetector({
+      listWindowTitles: async () => [],
+      listProcesses,
+      hasActiveAutoBridge: () => active,
+    });
+
+    det.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(listProcesses).toHaveBeenCalledTimes(1);
+    active = true;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(listProcesses).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not treat an enumeration failure as confirmed idle", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const listProcesses = vi.fn().mockResolvedValue([]);
+    const det = new VsCodeCodespaceDetector({
+      listWindowTitles: async () => { throw new Error("EnumWindows failed"); },
+      listProcesses,
+    });
+
+    det.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(listProcesses).toHaveBeenCalledTimes(3);
+  });
+
+  it("waits for the active scan rather than starting a duplicate or returning stale results", async () => {
+    const listProcesses = vi.fn().mockResolvedValue([]);
+    let resolveTitles!: (titles: string[]) => void;
+    const listWindowTitles = vi.fn(() => new Promise<string[]>((resolve) => { resolveTitles = resolve; }));
+    const info = csInfo("foo-bar-baz-q");
+    const det = new VsCodeCodespaceDetector({ listWindowTitles, listProcesses, listCodespaces: async () => [info] });
+
+    det.start();
+    const refresh = det.tick();
+    expect(det.tick()).toBe(refresh);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(listWindowTitles).toHaveBeenCalledTimes(1);
+    expect(det.getCurrent().size).toBe(0);
+
+    resolveTitles(["[Codespaces: foo-bar-baz-q] - Visual Studio Code"]);
+    await refresh;
+    expect(listProcesses).toHaveBeenCalledTimes(1);
+    expect(det.getCurrent().get(info.name)).toBe(info);
+  });
+
+  it("does not start another probe when discovery is stopped during a scan", async () => {
+    let resolveTitles!: (titles: string[]) => void;
+    const listProcesses = vi.fn().mockResolvedValue([]);
+    const listCodespaces = vi.fn().mockResolvedValue([csInfo("foo-bar-baz-q")]);
+    const det = new VsCodeCodespaceDetector({
+      listWindowTitles: () => new Promise((resolve) => { resolveTitles = resolve; }),
+      listProcesses,
+      listCodespaces,
+    });
+    const changed = vi.fn();
+    det.on("changed", changed);
+
+    det.start();
+    const currentScan = det.tick();
+    det.stop();
+    resolveTitles(["[Codespaces: foo-bar-baz-q] - Visual Studio Code"]);
+    await currentScan;
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(listProcesses).not.toHaveBeenCalled();
+    expect(listCodespaces).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
   });
 });

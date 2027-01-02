@@ -184,7 +184,11 @@ export class AutoBridgeOrchestrator {
       const models = this.getAgentModels();
       const modelOptions = this.getAgentModelOptions();
       void cleanup
-        .then(() => this.manager.connect(info, models, modelOptions, "vscode-auto"))
+        .then(() => {
+          // Opting out cancels pending automatic work, but doesn't tear down
+          // a tunnel the manager has already started.
+          if (this.running) return this.manager.connect(info, models, modelOptions, "vscode-auto");
+        })
         .catch((err) => {
           console.warn(`[AutoBridge] connect ${name} failed:`, err);
         })

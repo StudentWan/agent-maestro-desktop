@@ -13,7 +13,7 @@ Key features:
 - Auto-configures proxy settings for Claude Code, VSCode extension, and local CLI
 - Multi-model auto-detection and selection (automatically picks the best model after login)
 - Intuitive UI with request logs, model switching, and settings panel
-- VS Code Codespace auto-bridge: detects locally-open codespaces and tunnels them through the proxy automatically
+- Optional VS Code Codespace auto-bridge: detects locally-open codespaces and tunnels them through the proxy automatically when enabled
 
 > **Platform support:** Windows only. macOS and Linux are not supported at this time.
 
@@ -50,6 +50,8 @@ The installer will be generated in the `out/make` directory.
 2. After login, the app automatically configures Claude Code and VSCode extension to use the local proxy
 3. Use the sidebar UI to switch models, view request logs, and modify settings
 4. The proxy port defaults to 23337 and can be customized in the settings page
+
+Codespaces auto-bridge is **off by default**. You can still browse and connect to Codespaces manually; with auto-bridge off, the GitHub list refreshes when you open the tab or click **Refresh**, not on a timer. Turn on **Codespaces > Auto-connect from VS Code** only if you need automatic detection. It scans immediately, then about every 10 seconds while a Codespace is detected or an automatic tunnel is active, and every 30 seconds after a successful empty scan. While enabled, **Refresh** can check immediately. Turning auto-bridge off stops discovery without disconnecting existing tunnels.
 
 To hide Gemini's streamed reasoning summaries in Codex, turn off **Settings > Show Gemini reasoning summaries in Codex** in Agent Maestro. This local setting is on by default. Changes apply to new requests without restarting the proxy or editing Codex configuration. Answers, tool calls, reasoning effort, and existing conversation history are unaffected.
 
