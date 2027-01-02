@@ -74,10 +74,10 @@ describe("listWindowTitles", () => {
     expect(calls[0].args.join(" ")).toContain("EnumWindows");
   });
 
-  it("returns [] when powershell throws", async () => {
+  it("reports PowerShell failures instead of returning a successful empty list", async () => {
     const runner: WindowTitleRunner = async () => {
       throw new Error("boom");
     };
-    expect(await listWindowTitles("win32", runner)).toEqual([]);
+    await expect(listWindowTitles("win32", runner)).rejects.toThrow("boom");
   });
 });

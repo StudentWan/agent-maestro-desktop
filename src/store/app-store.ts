@@ -6,6 +6,7 @@ const store = new Store<StoreSchema>({
   defaults: {
     githubToken: null,
     codespaceToken: null,
+    codespaceAutoBridgeEnabled: false,
     proxyPort: DEFAULT_PROXY_PORT,
     autoStart: true,
     showCodexGeminiReasoning: true,
@@ -49,6 +50,14 @@ export function getCodespaceToken(): string | null {
 
 export function setCodespaceToken(token: string | null): void {
   store.set("codespaceToken", token);
+}
+
+export function getCodespaceAutoBridgeEnabled(): boolean {
+  return store.get("codespaceAutoBridgeEnabled") === true;
+}
+
+export function setCodespaceAutoBridgeEnabled(enabled: boolean): void {
+  store.set("codespaceAutoBridgeEnabled", enabled);
 }
 
 export function getProxyPort(): number {

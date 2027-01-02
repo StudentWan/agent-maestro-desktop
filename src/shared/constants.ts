@@ -49,6 +49,7 @@ export const MAX_PORT_RETRIES = 3;
 
 // VS Code Codespace auto-bridge
 export const VSCODE_DETECTOR_POLL_INTERVAL_MS = 10_000; // 10 seconds
+export const VSCODE_DETECTOR_IDLE_POLL_INTERVAL_MS = 30_000; // 30 seconds
 // Grace period before tearing down a tunnel after the codespace vanishes
 // from the detector. Short on purpose — the manager separately uses an
 // authoritative `gh cs list` state check before reconnecting, so we don't

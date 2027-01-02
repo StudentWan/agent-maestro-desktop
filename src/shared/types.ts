@@ -123,6 +123,7 @@ export interface StoreSchema {
    * Copilot OAuth App can't grant `codespace` itself.
    */
   codespaceToken: string | null;
+  codespaceAutoBridgeEnabled: boolean;
   proxyPort: number;
   autoStart: boolean;
   showCodexGeminiReasoning: boolean;

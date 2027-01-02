@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import {
   CODESPACE_LIST_CACHE_MS,
+  VSCODE_DETECTOR_IDLE_POLL_INTERVAL_MS,
   VSCODE_DETECTOR_POLL_INTERVAL_MS,
 } from "../shared/constants";
 import { listProcesses as defaultListProcesses, type ProcessInfo } from "./process-list";
@@ -13,6 +14,10 @@ import type { CodespaceInfo } from "./types";
 
 export interface VsCodeCodespaceDetectorOptions {
   intervalMs?: number;
+  /** Minimum delay between background scans after a confirmed empty local scan. */
+  idleIntervalMs?: number;
+  /** Keep scanning at the normal cadence while the manager has a live auto-bridge. */
+  hasActiveAutoBridge?: () => boolean;
   listProcesses?: () => Promise<ProcessInfo[]>;
   listWindowTitles?: () => Promise<string[]>;
   /**
@@ -98,6 +103,8 @@ function normalize(s: string): string {
 
 export class VsCodeCodespaceDetector extends EventEmitter {
   private readonly intervalMs: number;
+  private readonly idleIntervalMs: number;
+  private readonly hasActiveAutoBridge: () => boolean;
   private readonly cacheMs: number;
   private readonly listProcessesFn: () => Promise<ProcessInfo[]>;
   private readonly listWindowTitlesFn: () => Promise<string[]>;
@@ -108,11 +115,18 @@ export class VsCodeCodespaceDetector extends EventEmitter {
   private timer: ReturnType<typeof setInterval> | null = null;
   private current: Map<string, CodespaceInfo> = new Map();
   private codespaceCache: { fetchedAt: number; value: CodespaceInfo[] } | null = null;
-  private inFlight = false;
+  private inFlight: Promise<void> | null = null;
+  private scanGeneration = 0;
+  private idleUntil = 0;
 
   constructor(options: VsCodeCodespaceDetectorOptions = {}) {
     super();
     this.intervalMs = options.intervalMs ?? VSCODE_DETECTOR_POLL_INTERVAL_MS;
+    this.idleIntervalMs = Math.max(
+      this.intervalMs,
+      options.idleIntervalMs ?? VSCODE_DETECTOR_IDLE_POLL_INTERVAL_MS,
+    );
+    this.hasActiveAutoBridge = options.hasActiveAutoBridge ?? (() => false);
     this.cacheMs = options.codespaceListCacheMs ?? CODESPACE_LIST_CACHE_MS;
     this.listProcessesFn = options.listProcesses ?? (() => defaultListProcesses());
     this.listWindowTitlesFn =
@@ -128,11 +142,17 @@ export class VsCodeCodespaceDetector extends EventEmitter {
     if (this.timer) return;
     void this.tick();
     this.timer = setInterval(() => {
+      // A cheap timer check avoids launching PowerShell and scanning all
+      // local windows/processes at the active frequency when nothing is open.
+      if (this.nowFn() < this.idleUntil && !this.hasActiveAutoBridge()) return;
       void this.tick();
     }, this.intervalMs);
   }
 
   stop(): void {
+    // An OS call already in flight may finish, but a stopped detector must
+    // not continue to the next probe or publish a new set of candidates.
+    this.scanGeneration++;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -154,10 +174,20 @@ export class VsCodeCodespaceDetector extends EventEmitter {
     this.codespaceCache = null;
   }
 
-  /** Force a single detection pass. Public for tests and orchestrator startup. */
-  async tick(): Promise<void> {
-    if (this.inFlight) return;
-    this.inFlight = true;
+  /** Scan immediately, even while idle, or join a scan already in progress. */
+  tick(): Promise<void> {
+    if (!this.inFlight) {
+      this.inFlight = this.scan().finally(() => {
+        this.inFlight = null;
+      });
+    }
+    return this.inFlight;
+  }
+
+  private async scan(): Promise<void> {
+    const startedAt = this.nowFn();
+    const generation = this.scanGeneration;
+    this.idleUntil = 0;
     try {
       // Primary: window titles (works for VS Code Codespaces extension).
       // Capture failure separately from "no titles": a PowerShell hiccup
@@ -165,6 +195,7 @@ export class VsCodeCodespaceDetector extends EventEmitter {
       // otherwise look identical to "user closed VS Code", and the
       // auto-bridge would happily disconnect a healthy connection.
       const titlesResult = await this.safeListWindowTitlesResult();
+      if (generation !== this.scanGeneration) return;
       const titleCandidates = new Set<string>();
       for (const title of titlesResult.titles) {
         const name = extractCodespaceDisplayNameFromTitle(title);
@@ -177,6 +208,7 @@ export class VsCodeCodespaceDetector extends EventEmitter {
       // VS Code.
       const excludePids = this.getExcludePidsFn();
       const processesResult = await this.safeListProcessesResult();
+      if (generation !== this.scanGeneration) return;
       const cmdCandidates = new Set<string>();
       for (const p of processesResult.processes) {
         if (excludePids.has(p.pid)) continue;
@@ -197,6 +229,9 @@ export class VsCodeCodespaceDetector extends EventEmitter {
 
       const allCandidates = new Set<string>([...titleCandidates, ...cmdCandidates]);
       if (allCandidates.size === 0) {
+        if (!titlesResult.failed && !processesResult.failed) {
+          this.idleUntil = startedAt + this.idleIntervalMs;
+        }
         // Genuinely nothing detected — emit empty to drive grace timers.
         // But if exactly one source failed AND the other is empty, that's
         // also ambiguous: hold previous state instead of emitting empty,
@@ -212,6 +247,7 @@ export class VsCodeCodespaceDetector extends EventEmitter {
       }
 
       const codespaces = await this.getCodespaces();
+      if (generation !== this.scanGeneration) return;
 
       // Build a forgiving lookup: by exact API name, normalized API name,
       // and normalized displayName.
@@ -260,8 +296,6 @@ export class VsCodeCodespaceDetector extends EventEmitter {
       this.maybeEmit(next);
     } catch (err) {
       console.warn("[VsCodeCodespaceDetector] tick failed:", err);
-    } finally {
-      this.inFlight = false;
     }
   }
 
@@ -276,27 +310,9 @@ export class VsCodeCodespaceDetector extends EventEmitter {
     this.emit("changed", new Map(next));
   }
 
-  private async safeListProcesses(): Promise<ProcessInfo[]> {
-    try {
-      return await this.listProcessesFn();
-    } catch (err) {
-      console.warn("[VsCodeCodespaceDetector] listProcesses failed:", err);
-      return [];
-    }
-  }
-
-  private async safeListWindowTitles(): Promise<string[]> {
-    try {
-      return await this.listWindowTitlesFn();
-    } catch (err) {
-      console.warn("[VsCodeCodespaceDetector] listWindowTitles failed:", err);
-      return [];
-    }
-  }
-
   /**
-   * Like safeListProcesses but reports whether the underlying call threw.
-   * Used by tick() to distinguish "successfully observed empty" from
+   * Reports whether the underlying process scan threw so scan() can
+   * distinguish "successfully observed empty" from
    * "couldn't observe at all" — only the former is a real signal that
    * VS Code is gone.
    */

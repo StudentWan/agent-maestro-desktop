@@ -16,6 +16,8 @@ import {
   setGithubToken,
   getCodespaceToken,
   setCodespaceToken,
+  getCodespaceAutoBridgeEnabled,
+  setCodespaceAutoBridgeEnabled,
   getProxyPort,
   getAutoStart,
   setAutoStart,
@@ -194,11 +196,19 @@ function getOrCreateCodespaceManager(): CodespaceManager {
 }
 
 function ensureAutoBridgeRunning(): void {
+  if (!copilotClient || !getCodespaceAutoBridgeEnabled()) return;
   if (autoBridge && vscodeDetector) return;
   const manager = getOrCreateCodespaceManager();
   vscodeDetector = new VsCodeCodespaceDetector({
     getToken: () => getCodespaceToken() ?? undefined,
     getExcludePids: () => manager.getOwnPids(),
+    hasActiveAutoBridge: () => manager.getConnections().some(({ source, connectionState }) =>
+      source === "vscode-auto" && (
+        connectionState === "connecting" ||
+        connectionState === "connected" ||
+        connectionState === "reconnecting"
+      ),
+    ),
   });
   autoBridge = new AutoBridgeOrchestrator(vscodeDetector, manager, {
     getAgentModels: () => getAgentModelMap(),
@@ -207,6 +217,13 @@ function ensureAutoBridgeRunning(): void {
   vscodeDetector.start();
   autoBridge.start();
   console.log("[IPC] VS Code Codespace auto-bridge started");
+}
+
+function stopAutoBridge(): void {
+  autoBridge?.stop();
+  autoBridge = null;
+  vscodeDetector?.stop();
+  vscodeDetector = null;
 }
 
 /**
@@ -437,8 +454,7 @@ async function runCopilotDeviceFlowAndInstallToken(): Promise<AuthStatus> {
     console.error("[IPC] applyAllLocalConfigs error (post-login):", err);
   });
 
-  // Start the VS Code Codespace auto-bridge (it'll be a no-op if codespace
-  // token is missing — connect attempts will fail until user grants).
+  // Resume the VS Code Codespace auto-bridge only if the user opted in.
   ensureAutoBridgeRunning();
 
   return status;
@@ -542,10 +558,7 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle("auth:logout" satisfies IpcChannels, async () => {
     // Stop auto-bridge so it doesn't reconnect during logout
-    autoBridge?.stop();
-    autoBridge = null;
-    vscodeDetector?.stop();
-    vscodeDetector = null;
+    stopAutoBridge();
 
     // Dispose token manager and client
     tokenManager?.dispose();
@@ -911,6 +924,23 @@ export function registerIpcHandlers(): void {
 
   // --- Codespace handlers ---
 
+  ipcMain.handle("codespace:get-auto-bridge-enabled" satisfies IpcChannels, () =>
+    getCodespaceAutoBridgeEnabled(),
+  );
+
+  ipcMain.handle("codespace:set-auto-bridge-enabled" satisfies IpcChannels, (_event, enabled: unknown) => {
+    if (typeof enabled !== "boolean") {
+      throw new TypeError("Codespace auto-bridge preference must be a boolean");
+    }
+    setCodespaceAutoBridgeEnabled(enabled);
+    if (enabled) {
+      ensureAutoBridgeRunning();
+    } else {
+      // Stop discovery, not the tunnels or their health checks.
+      stopAutoBridge();
+    }
+  });
+
   ipcMain.handle("codespace:check-gh-cli" satisfies IpcChannels, async (): Promise<GhCliStatus> => {
     return checkGhCli();
   });
@@ -923,13 +953,19 @@ export function registerIpcHandlers(): void {
   /**
    * Returns the names of codespaces the local VS Code is currently
    * connected to. Used by the renderer to filter the codespace list down
-   * to "what's actually open right now". Returns [] if the detector hasn't
-   * ticked yet or no VS Code window has a Codespaces title.
+   * to "what's actually open right now". Take a fresh local observation only
+   * on an explicit refresh; background requests use the detector's snapshot.
    */
-  ipcMain.handle("codespace:list-active-vscode" satisfies IpcChannels, (): string[] => {
-    if (!vscodeDetector) return [];
-    return Array.from(vscodeDetector.getCurrent().keys());
-  });
+  ipcMain.handle(
+    "codespace:list-active-vscode" satisfies IpcChannels,
+    async (_event, refresh: unknown): Promise<string[]> => {
+      const detector = vscodeDetector;
+      if (!detector) return [];
+      if (refresh === true) await detector.tick();
+      // A logout may have stopped the detector while this scan was pending.
+      return detector === vscodeDetector ? Array.from(detector.getCurrent().keys()) : [];
+    },
+  );
 
   ipcMain.handle("codespace:connect" satisfies IpcChannels, async (_event, name: string): Promise<CodespaceConnection> => {
     // Ensure proxy is running before connecting
@@ -1050,10 +1086,7 @@ function formatModelPreview(modelIds: string[]): string {
 
 export function cleanup(): void {
   // Stop auto-bridge first so it doesn't try to act during shutdown
-  autoBridge?.stop();
-  autoBridge = null;
-  vscodeDetector?.stop();
-  vscodeDetector = null;
+  stopAutoBridge();
 
   // Kill all SSH tunnel processes synchronously (best-effort)
   if (codespaceManager) {

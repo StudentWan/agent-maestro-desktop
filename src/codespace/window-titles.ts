@@ -40,7 +40,7 @@ public class WinEnum {
   public static extern bool IsWindowVisible(IntPtr hWnd);
 }
 '@
-Add-Type -TypeDefinition $src -Language CSharp -ErrorAction SilentlyContinue
+Add-Type -TypeDefinition $src -Language CSharp -ErrorAction Stop
 $titles = New-Object 'System.Collections.Generic.List[string]'
 $cb = [WinEnum+EnumDelegate]{
   param($h,$l)
@@ -77,25 +77,21 @@ export function parseWindowTitles(stdout: string): string[] {
 /**
  * Returns visible top-level window titles. Currently Windows-only — on
  * other platforms returns []. macOS/Linux can be added later via AppleScript
- * / wmctrl if needed.
+ * / wmctrl if needed. A failed Windows scan is not an empty desktop.
  */
 export async function listWindowTitles(
   platform: NodeJS.Platform = process.platform,
   runner: WindowTitleRunner = defaultRunner,
 ): Promise<string[]> {
   if (platform !== "win32") return [];
-  try {
-    const { stdout } = await runner("powershell.exe", [
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-Command",
-      WINDOW_ENUM_PS,
-    ]);
-    return parseWindowTitles(stdout);
-  } catch {
-    return [];
-  }
+  const { stdout } = await runner("powershell.exe", [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-Command",
+    WINDOW_ENUM_PS,
+  ]);
+  return parseWindowTitles(stdout);
 }
 
 /**

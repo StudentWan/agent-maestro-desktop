@@ -1,4 +1,11 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import type {
   CodespaceConnection,
   CodespaceConnectionProgress,
@@ -7,15 +14,17 @@ import type {
   GhCliStatus,
 } from "../../codespace/types";
 import { KNOWN_CODESPACE_STATES } from "../../codespace/types";
+import { CODESPACE_LIST_POLL_INTERVAL_MS } from "../../shared/constants";
 import { canPollCodespaces } from "../utils/ui-helpers";
 import CopyButton from "./CopyButton";
+import ToggleSwitch from "./ToggleSwitch";
 
 const api = window.copilotBridge;
 
-const POLL_INTERVAL_MS = 60_000; // 60 seconds
 const GH_REFRESH_CMD = "gh auth refresh -h github.com -s codespace";
 
 interface Props {
+  active: boolean;
   authenticated: boolean;
   onConnectedCountChange?: (count: number) => void;
 }
@@ -24,6 +33,30 @@ type DisplayItem = {
   info: CodespaceInfo;
   connection?: CodespaceConnection;
 };
+
+function isDocumentVisible(): boolean {
+  return !document.hidden;
+}
+
+function subscribeToVisibilityChange(onChange: () => void): () => void {
+  document.addEventListener("visibilitychange", onChange);
+  return () => document.removeEventListener("visibilitychange", onChange);
+}
+
+function updateConnections(
+  connections: CodespaceConnection[],
+  next: CodespaceConnection,
+): CodespaceConnection[] {
+  const index = connections.findIndex((connection) => connection.id === next.id);
+  // The manager emits "available" after removing a tunnel from its map.
+  if (next.connectionState === "available") {
+    return index < 0 ? connections : connections.filter((c) => c.id !== next.id);
+  }
+  if (index < 0) return [...connections, next];
+  const updated = [...connections];
+  updated[index] = next;
+  return updated;
+}
 
 function stateIcon(state: string | undefined): string {
   switch (state) {
@@ -121,6 +154,7 @@ function describeError(code: CodespaceErrorCode | undefined): string | null {
 }
 
 export default function CodespacePanel({
+  active,
   authenticated,
   onConnectedCountChange,
 }: Props) {
@@ -132,25 +166,98 @@ export default function CodespacePanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedDetails, setExpandedDetails] = useState<Set<string>>(new Set());
-  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [autoBridgePreference, setAutoBridgePreference] = useState<boolean | null>(null);
+  const [savingAutoBridge, setSavingAutoBridge] = useState(false);
+  const [autoBridgeError, setAutoBridgeError] = useState<string | null>(null);
+  const refreshRequest = useRef<symbol | null>(null);
+  const autoBridgeMutation = useRef<symbol | null>(null);
+  const documentVisible = useSyncExternalStore(subscribeToVisibilityChange, isDocumentVisible);
 
+  const canView = authenticated && active && documentVisible;
+  const autoBridgeEnabled = autoBridgePreference === true;
+  const canRefresh =
+    canView && !savingAutoBridge && (autoBridgePreference !== null || autoBridgeError !== null);
   const pollAllowed = canPollCodespaces(ghStatus);
+
+  // Read the local preference only when first opening the Codespaces tab.
+  useEffect(() => {
+    if (!canView || autoBridgePreference !== null) return;
+    let disposed = false;
+    setAutoBridgeError(null);
+    void api.codespace.getAutoBridgeEnabled().then((enabled) => {
+      if (!disposed) setAutoBridgePreference(enabled);
+    }).catch(() => {
+      if (!disposed) {
+        setAutoBridgeError("Could not load the auto-connect preference. Reopen Codespaces to retry.");
+      }
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [canView, autoBridgePreference]);
+
+  useEffect(() => () => {
+    autoBridgeMutation.current = null;
+  }, []);
+
+  const handleAutoBridgeChange = useCallback(async (enabled: boolean) => {
+    if (
+      !canView ||
+      autoBridgePreference === null ||
+      enabled === autoBridgePreference ||
+      autoBridgeMutation.current !== null
+    ) {
+      return;
+    }
+
+    const mutation = Symbol();
+    autoBridgeMutation.current = mutation;
+    // An in-flight gh status result must not start a scan using the old setting.
+    refreshRequest.current = null;
+    setLoading(false);
+    setSavingAutoBridge(true);
+    setAutoBridgeError(null);
+    try {
+      await api.codespace.setAutoBridgeEnabled(enabled);
+      if (autoBridgeMutation.current !== mutation) return;
+      setAutoBridgePreference(enabled);
+      if (!enabled) setActiveVscode([]);
+    } catch {
+      if (autoBridgeMutation.current === mutation) {
+        setAutoBridgeError("Could not save the auto-connect preference. Try again.");
+      }
+    } finally {
+      if (autoBridgeMutation.current === mutation) {
+        autoBridgeMutation.current = null;
+        setSavingAutoBridge(false);
+      }
+    }
+  }, [canView, autoBridgePreference]);
 
   useEffect(() => {
     const connected = connections.filter((c) => c.connectionState === "connected").length;
     onConnectedCountChange?.(connected);
   }, [connections, onConnectedCountChange]);
 
-  const refresh = useCallback(async () => {
-    if (!authenticated) return;
+  const refresh = useCallback(async (scanVscode = false) => {
+    if (
+      !canRefresh ||
+      document.hidden ||
+      refreshRequest.current !== null ||
+      autoBridgeMutation.current !== null
+    ) {
+      return;
+    }
+    const request = Symbol();
+    refreshRequest.current = request;
+    const isCurrent = () => refreshRequest.current === request && !document.hidden;
+
     setLoading(true);
     setError(null);
     try {
       const status = (await api.codespace.checkGhCli()) as GhCliStatus;
+      if (!isCurrent()) return;
       setGhStatus(status);
-
-      const conns = (await api.codespace.getConnections()) as CodespaceConnection[];
-      setConnections(conns);
 
       // Avoid calling `gh api /user/codespaces` (which spams HTTP 403 every
       // minute) when gh CLI is missing or lacks the `codespace` scope.
@@ -160,83 +267,70 @@ export default function CodespacePanel({
         return;
       }
 
-      const [list, active] = await Promise.all([
+      const [list, detected] = await Promise.all([
         api.codespace.list().catch((err) => {
-          setError(err instanceof Error ? err.message : String(err));
+          if (isCurrent()) {
+            setError(err instanceof Error ? err.message : String(err));
+          }
           return [] as CodespaceInfo[];
         }),
-        api.codespace.listActiveVscode().catch(() => [] as string[]),
+        autoBridgeEnabled
+          ? (scanVscode ? api.codespace.listActiveVscode(true) : api.codespace.listActiveVscode())
+              .catch(() => [] as string[])
+          : Promise.resolve([] as string[]),
       ]);
+      if (!isCurrent()) return;
       setCodespaces(list as CodespaceInfo[]);
-      setActiveVscode(active as string[]);
+      setActiveVscode(detected as string[]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (isCurrent()) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (refreshRequest.current === request) {
+        refreshRequest.current = null;
+        setLoading(false);
+      }
+    }
+  }, [canRefresh, autoBridgeEnabled]);
+
+  // Ignore in-flight results as soon as the tab/window hides or we sign out.
+  useLayoutEffect(() => {
+    if (!canRefresh) setLoading(false);
+    return () => {
+      refreshRequest.current = null;
+    };
+  }, [canRefresh, autoBridgeEnabled]);
+
+  useEffect(() => {
+    if (!authenticated) {
+      setGhStatus(null);
+      setCodespaces([]);
+      setActiveVscode([]);
+      setError(null);
     }
   }, [authenticated]);
 
-  // Initial load once on mount / auth change
+  // Opening the tab or restoring the window rechecks gh permissions. When
+  // auto-connect is enabled, the main process handles its initial scan.
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (canRefresh) void refresh();
+  }, [canRefresh, refresh]);
 
-  // Only poll every 60s when gh CLI actually has codespace permission
   useEffect(() => {
-    if (!authenticated || !pollAllowed) {
-      if (pollTimerRef.current) {
-        clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-      return;
-    }
+    if (!canRefresh || !pollAllowed || !autoBridgeEnabled) return;
+    const timer = setInterval(() => void refresh(), CODESPACE_LIST_POLL_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [canRefresh, pollAllowed, autoBridgeEnabled, refresh]);
 
-    const startPolling = () => {
-      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
-      pollTimerRef.current = setInterval(() => void refresh(), POLL_INTERVAL_MS);
-    };
-
-    const stopPolling = () => {
-      if (pollTimerRef.current) {
-        clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-    };
-
-    const handleVisibility = () => {
-      if (document.hidden) {
-        stopPolling();
-      } else {
-        void refresh();
-        startPolling();
-      }
-    };
-
-    startPolling();
-    document.addEventListener("visibilitychange", handleVisibility);
-
-    return () => {
-      stopPolling();
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, [authenticated, pollAllowed, refresh]);
-
-  // Listen for live connection status changes
+  // Keep the badge current without a gh subprocess or catalog refresh.
   useEffect(() => {
+    let disposed = false;
+    let pending: Map<string, CodespaceConnection> | null = new Map();
     const unsubStatus = api.codespace.onStatusChanged((conn) => {
       const c = conn as CodespaceConnection;
-      setConnections((prev) => {
-        const existing = prev.findIndex((p) => p.id === c.id);
-        if (existing >= 0) {
-          const next = [...prev];
-          next[existing] = c;
-          return next;
-        }
-        if (c.connectionState !== "available") {
-          return [...prev, c];
-        }
-        return prev.filter((p) => p.id !== c.id);
-      });
+      pending?.set(c.id, c);
+      setConnections((prev) => updateConnections(prev, c));
     });
 
     const unsubError = api.codespace.onError((err) => {
@@ -244,19 +338,32 @@ export default function CodespacePanel({
       setError(`${e.name}: ${e.message}`);
     });
 
+    void api.codespace.getConnections().then((snapshot: CodespaceConnection[]) => {
+      if (disposed || pending === null) return;
+      // A status event already delivered while IPC was in flight is newer
+      // than the snapshot. Apply it last so the badge never rolls back.
+      setConnections([...pending.values()].reduce(updateConnections, snapshot));
+      pending = null;
+    }).catch(() => {
+      // Live IPC updates can still hydrate the badge if the snapshot fails.
+      pending = null;
+    });
+
     return () => {
+      disposed = true;
       unsubStatus();
       unsubError();
     };
   }, []);
 
-  // Tick every 15s when at least one connection is active so uptime stays fresh
+  // Only refresh uptime text while it can actually be seen.
   const [, setNow] = useState(0);
+  const hasConnectedTunnel = connections.some((c) => c.connectionState === "connected");
   useEffect(() => {
-    if (connections.length === 0) return;
+    if (!canRefresh || !hasConnectedTunnel) return;
     const id = setInterval(() => setNow((n) => n + 1), 15_000);
     return () => clearInterval(id);
-  }, [connections.length]);
+  }, [canRefresh, hasConnectedTunnel]);
 
   const toggleDetails = useCallback((name: string) => {
     setExpandedDetails((prev) => {
@@ -298,13 +405,13 @@ export default function CodespacePanel({
 
   const activeNameSet = new Set(activeVscode);
   const connectedNameSet = new Set(connections.map((c) => c.id));
-  const filtered = showAll
+  const filtered = !autoBridgeEnabled || showAll
     ? codespaces
     : codespaces.filter(
         (info) => activeNameSet.has(info.name) || connectedNameSet.has(info.name),
       );
 
-  const items: DisplayItem[] = filtered
+  const items: DisplayItem[] = [...filtered]
     .sort((a, b) => new Date(b.lastUsedAt).getTime() - new Date(a.lastUsedAt).getTime())
     .map((info) => ({
       info,
@@ -329,7 +436,7 @@ export default function CodespacePanel({
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {pollAllowed && (
+          {pollAllowed && autoBridgeEnabled && (
             <label className="text-xs text-slate-400 flex items-center gap-1.5 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -345,13 +452,37 @@ export default function CodespacePanel({
           )}
           <button
             type="button"
-            onClick={() => void refresh()}
-            disabled={loading}
+            onClick={() => void refresh(true)}
+            disabled={loading || !canRefresh}
             className="text-xs px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors disabled:opacity-50"
           >
             {loading ? "Refreshing..." : "Refresh"}
           </button>
         </div>
+      </div>
+
+      <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2.5">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <label htmlFor="codespaces-auto-connect" className="text-xs text-slate-200 font-medium cursor-pointer">
+              Auto-connect from VS Code
+            </label>
+            <p id="codespaces-auto-connect-description" className="text-[11px] text-slate-500 mt-0.5">
+              When off, Agent Maestro does not scan for local VS Code Codespaces.
+              Manual connections and existing tunnels keep working.
+            </p>
+          </div>
+          <ToggleSwitch
+            id="codespaces-auto-connect"
+            ariaLabel="Auto-connect from VS Code"
+            ariaDescribedBy="codespaces-auto-connect-description"
+            checked={autoBridgeEnabled}
+            disabled={autoBridgePreference === null || savingAutoBridge}
+            onChange={(enabled) => void handleAutoBridgeChange(enabled)}
+          />
+        </div>
+        {savingAutoBridge && <p role="status" className="text-[11px] text-slate-400 mt-1">Saving…</p>}
+        {autoBridgeError && <p role="alert" className="text-[11px] text-rose-300 mt-1">{autoBridgeError}</p>}
       </div>
 
       {/* gh CLI status */}

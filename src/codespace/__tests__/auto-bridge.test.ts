@@ -107,6 +107,24 @@ describe("AutoBridgeOrchestrator", () => {
     );
   });
 
+  it("does not start queued auto-connects or disconnect existing tunnels after stopping", async () => {
+    const det = new FakeDetector();
+    const mgr = new FakeManager();
+    mgr.connections.push(makeConn("current-codespace", "vscode-auto"));
+    const orch = new AutoBridgeOrchestrator(det as never, mgr as never, {
+      graceMs: 1000,
+      getAgentModels: () => ({ claude: "m", codex: "" }),
+    });
+    orch.start();
+    det.emitSet(new Map([["new-codespace", csInfo("new-codespace")]]));
+    orch.stop();
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(mgr.connectMock).not.toHaveBeenCalled();
+    expect(mgr.disconnectMock).not.toHaveBeenCalled();
+    expect(mgr.getConnections()).toHaveLength(1);
+  });
+
   it("does NOT disconnect a healthy `connected` entry when detection blips (defers instead)", async () => {
     // Regression for the "[AutoBridge] grace expired ... (state=connected) —
     // disconnecting" log we saw in the wild: detector momentarily lost the

@@ -184,9 +184,10 @@ export default function App() {
           <RequestLog logs={logs} onClear={handleClearLogs} />
         </div>
 
-        {/* Keep CodespacePanel mounted in DOM (hidden when inactive) so live tunnel status badge stays synced */}
+        {/* Keep tunnel status subscribed even when the Codespaces tab is hidden. */}
         <div className={activeTab === "codespaces" ? "block" : "hidden"}>
           <CodespacePanel
+            active={activeTab === "codespaces"}
             authenticated={authStatus.authenticated}
             onConnectedCountChange={setCodespaceConnectedCount}
           />

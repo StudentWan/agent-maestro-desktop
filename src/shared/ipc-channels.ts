@@ -33,6 +33,8 @@ export type IpcChannels =
   | "settings:get-codex-show-legacy-models"
   | "settings:set-codex-show-legacy-models"
   // ---- Codespace ----
+  | "codespace:get-auto-bridge-enabled"
+  | "codespace:set-auto-bridge-enabled"
   | "codespace:check-gh-cli"
   | "codespace:list"
   | "codespace:list-active-vscode"
